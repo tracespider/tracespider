@@ -108,6 +108,27 @@ const migrations: Migration[] = [
       'CREATE INDEX IF NOT EXISTS issues_project_assignee ON issues(project_id,assignee_id)',
     ],
   },
+  {
+    id: 8,
+    name: 'alert_rules',
+    statements: [
+      // Channel targets (webhook URLs act as credentials) are encrypted in channels_json.
+      `CREATE TABLE IF NOT EXISTS alert_rules (
+        id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,name TEXT NOT NULL,enabled INTEGER NOT NULL,
+        config_json TEXT NOT NULL,channels_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL
+      )`,
+      'CREATE INDEX IF NOT EXISTS alert_rules_project ON alert_rules(project_id)',
+      // Alert cooldowns shared by all instances.
+      'CREATE TABLE IF NOT EXISTS alert_state (alert_key TEXT PRIMARY KEY,until TEXT NOT NULL)',
+      'CREATE INDEX IF NOT EXISTS alert_state_until ON alert_state(until)',
+      // Events per issue and minute of arrival, for "N events in M minutes" rules; kept for about a day.
+      `CREATE TABLE IF NOT EXISTS issue_minute_stats (
+        issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,minute_bucket TEXT NOT NULL,event_count INTEGER NOT NULL,
+        PRIMARY KEY(issue_id,minute_bucket)
+      )`,
+      'CREATE INDEX IF NOT EXISTS issue_minute_stats_bucket ON issue_minute_stats(minute_bucket)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

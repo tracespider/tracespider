@@ -409,8 +409,90 @@ async function loadAgentRuns() {
 function showSetup() {
   showView('setup');
   if (!state.project) { $('#setup-view').innerHTML = `<div class="empty">${can('project:write') ? 'Create a project to get a DSN.' : 'No projects yet. Ask an administrator to create one.'}</div>`; return; }
-  $('#setup-view').innerHTML = `<div class="setup-grid"><section class="card"><h3>1. Browser setup</h3><pre class="code">npm install @tracespider/sdk\n\nimport { init } from '@tracespider/sdk';\ninit({\n  dsn: '${esc(dsn())}',\n  release: 'web@1.0.0',\n  environment: 'production'\n});</pre></section><section class="card"><h3>2. Node / Express setup</h3><pre class="code">import { init, requestHandler, errorHandler }\n  from '@tracespider/sdk/node';\ninit({ dsn: process.env.TRACESPIDER_DSN });\napp.use(requestHandler());\n// routes\napp.use(errorHandler());</pre></section><section class="card"><h3>Current DSN</h3><p class="dsn">${esc(dsn())}</p><p class="issue-meta">The DSN contains only the public ingest key and cannot read events. Restrict allowed origins in production.</p></section><section class="card"><h3>AI Agent</h3><p class="issue-meta">Set TRACESPIDER_AGENT_COMMAND, TRACESPIDER_TARGET_REPO, and TRACESPIDER_VERIFY_COMMAND. On any issue you can copy the AI log or start a fix job, which opens a draft PR by default. Only owners can configure the agent command.</p></section>${can('project:write') ? emailAlertsCard() : ''}</div>`;
+  $('#setup-view').innerHTML = `<div class="setup-grid"><section class="card"><h3>1. Browser setup</h3><pre class="code">npm install @tracespider/sdk\n\nimport { init } from '@tracespider/sdk';\ninit({\n  dsn: '${esc(dsn())}',\n  release: 'web@1.0.0',\n  environment: 'production'\n});</pre></section><section class="card"><h3>2. Node / Express setup</h3><pre class="code">import { init, requestHandler, errorHandler }\n  from '@tracespider/sdk/node';\ninit({ dsn: process.env.TRACESPIDER_DSN });\napp.use(requestHandler());\n// routes\napp.use(errorHandler());</pre></section><section class="card"><h3>Current DSN</h3><p class="dsn">${esc(dsn())}</p><p class="issue-meta">The DSN contains only the public ingest key and cannot read events. Restrict allowed origins in production.</p></section><section class="card"><h3>AI Agent</h3><p class="issue-meta">Set TRACESPIDER_AGENT_COMMAND, TRACESPIDER_TARGET_REPO, and TRACESPIDER_VERIFY_COMMAND. On any issue you can copy the AI log or start a fix job, which opens a draft PR by default. Only owners can configure the agent command.</p></section>${can('project:write') ? emailAlertsCard() : ''}<section class="card wide" id="alert-rules"></section></div>`;
   if ($('#email-alerts-form')) $('#email-alerts-form').onsubmit = saveEmailAlerts;
+  renderAlertRules().catch((error) => toast(error.message));
+}
+
+const CHANNEL_LABELS = { slack: 'Slack', teams: 'Microsoft Teams', discord: 'Discord', feishu: 'Feishu / Lark', dingtalk: 'DingTalk', wecom: 'WeCom', webhook: 'Webhook', email: 'Email' };
+const SIGNED_CHANNELS = ['webhook', 'feishu', 'dingtalk'];
+const URL_EXAMPLES = {
+  slack: 'https://hooks.slack.com/services/…', teams: 'Workflows webhook URL from Teams', discord: 'https://discord.com/api/webhooks/…',
+  feishu: 'https://open.feishu.cn/open-apis/bot/v2/hook/…', dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=…',
+  wecom: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…', webhook: 'https://example.com/hooks/tracespider',
+};
+const RULE_TRIGGERS = { new: 'New issue', regression: 'Regression or reopened', spike: 'Sudden spike' };
+
+function ruleSummary(rule) {
+  const when = [...rule.triggers.map((trigger) => RULE_TRIGGERS[trigger]), rule.frequency && `${rule.frequency.events.toLocaleString()} events in ${rule.frequency.minutes} min`].filter(Boolean).join(' or ');
+  const scope = [rule.levels?.length && rule.levels.join('/'), rule.environments?.length && rule.environments.join(', ')].filter(Boolean).join(' · ');
+  const to = rule.channels.map((channel) => channel.type === 'email' ? `Email (${channel.recipients.length})` : `${CHANNEL_LABELS[channel.type]} ${channel.target || ''}`).join(', ');
+  return `${when}${scope ? ` · ${scope}` : ''} → ${to} · at most once per ${rule.cooldownMinutes} min per issue`;
+}
+
+async function renderAlertRules() {
+  const card = $('#alert-rules');
+  if (!card || !state.project) return;
+  const { rules } = await json(`${projectPath()}/alert-rules`);
+  const editable = can('project:write');
+  card.innerHTML = `<h3>Alert rules</h3><p class="issue-meta">Send alerts to chat tools, webhooks, or email when issues appear, come back, spike, or pass an event count. Every instance shares the cooldown, so each alert is sent once.</p>
+  ${rules.length ? `<div class="list">${rules.map((rule) => `<div class="list-row"><div><strong>${esc(rule.name)}</strong>${rule.enabled ? '' : '<span class="tag">Paused</span>'}<span class="issue-meta">${esc(ruleSummary(rule))}</span></div>${editable ? `<div class="row-actions"><label class="check"><input type="checkbox" data-rule-toggle="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}> On</label><button class="secondary" data-rule-test="${esc(rule.id)}">Send test</button><button class="secondary danger" data-rule-delete="${esc(rule.id)}">Delete</button></div>` : ''}</div>`).join('')}</div>` : '<p class="issue-meta">No rules yet.</p>'}
+  ${editable ? `<details class="rule-create"${rules.length ? '' : ' open'}><summary>New alert rule</summary><form id="rule-form" class="stack-form rule-form">
+    <label>Name<input name="name" required maxlength="100" placeholder="e.g. Production errors to #oncall"></label>
+    <fieldset><legend>When</legend>${Object.entries(RULE_TRIGGERS).map(([key, label]) => `<label class="check"><input type="checkbox" name="trigger" value="${key}" ${key === 'new' ? 'checked' : ''}> ${label}</label>`).join('')}
+      <div class="inline-fields"><span>or when an issue gets</span><input name="frequencyEvents" type="number" min="1" placeholder="100" aria-label="Number of events"><span>events within</span><input name="frequencyMinutes" type="number" min="1" max="1440" placeholder="10" aria-label="Minutes"><span>minutes</span></div></fieldset>
+    <fieldset><legend>Only for (optional)</legend>${['fatal', 'error', 'warning'].map((level) => `<label class="check"><input type="checkbox" name="level" value="${level}"> ${level}</label>`).join('')}<label>Environments, comma-separated<input name="environments" placeholder="production"></label></fieldset>
+    <fieldset><legend>Send to</legend><label>Channel<select name="type">${Object.entries(CHANNEL_LABELS).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select></label>
+      <label data-field="url">Webhook URL<input name="url" type="url" placeholder="https://hooks.slack.com/services/…"></label>
+      <label data-field="secret" hidden>Signing secret (optional)<input name="secret" autocomplete="off"></label>
+      <label data-field="recipients" hidden>Recipients, one per line<textarea name="recipients" rows="2" placeholder="oncall@example.com"></textarea></label></fieldset>
+    <label>Cooldown in minutes<input name="cooldownMinutes" type="number" min="0" max="10080" value="30"></label>
+    <button>Create rule</button><p class="issue-meta">Webhook URLs and secrets are encrypted at rest and never shown again. Alerts include the error title and URL, so send them only to trusted channels.</p></form></details>` : ''}`;
+  if (!editable) return;
+  const form = $('#rule-form');
+  const syncFields = () => {
+    const type = form.elements.type.value;
+    form.querySelector('[data-field=url]').hidden = type === 'email';
+    form.querySelector('[data-field=recipients]').hidden = type !== 'email';
+    form.querySelector('[data-field=secret]').hidden = !SIGNED_CHANNELS.includes(type);
+    form.elements.url.placeholder = URL_EXAMPLES[type] || '';
+  };
+  form.elements.type.onchange = syncFields;
+  syncFields();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const type = data.get('type');
+    const events = Number(data.get('frequencyEvents')); const minutes = Number(data.get('frequencyMinutes'));
+    const channel = type === 'email'
+      ? { type, recipients: String(data.get('recipients')).split(/[\s,;]+/).filter(Boolean) }
+      : { type, url: String(data.get('url')).trim(), ...(SIGNED_CHANNELS.includes(type) && data.get('secret') ? { secret: String(data.get('secret')) } : {}) };
+    const body = {
+      name: data.get('name'), triggers: data.getAll('trigger'), levels: data.getAll('level'),
+      environments: String(data.get('environments')).split(',').map((item) => item.trim()).filter(Boolean),
+      cooldownMinutes: Number(data.get('cooldownMinutes') || 0), channels: [channel],
+      ...(events || minutes ? { frequency: { events, minutes } } : {}),
+    };
+    try { await send(`${projectPath()}/alert-rules`, 'POST', body); toast('Alert rule created'); renderAlertRules(); } catch (error) { toast(error.message); }
+  };
+  card.querySelectorAll('[data-rule-toggle]').forEach((input) => { input.onchange = async () => {
+    try { await send(`${projectPath()}/alert-rules/${input.dataset.ruleToggle}`, 'PATCH', { enabled: input.checked }); toast(input.checked ? 'Rule turned on' : 'Rule paused'); } catch (error) { toast(error.message); }
+    renderAlertRules();
+  }; });
+  card.querySelectorAll('[data-rule-test]').forEach((button) => { button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const { results } = await send(`${projectPath()}/alert-rules/${button.dataset.ruleTest}/test`, 'POST', {});
+      const failed = results.filter((result) => !result.ok);
+      toast(failed.length ? `Test failed: ${failed.map((result) => `${CHANNEL_LABELS[result.type]}: ${result.error}`).join('; ')}` : `Test alert sent to ${results.length} channel${results.length === 1 ? '' : 's'}`);
+    } catch (error) { toast(error.message); }
+    button.disabled = false;
+  }; });
+  card.querySelectorAll('[data-rule-delete]').forEach((button) => { button.onclick = async () => {
+    if (!await ask({ title: 'Delete alert rule', text: 'Alerts from this rule stop immediately.', submit: 'Delete' })) return;
+    try { await send(`${projectPath()}/alert-rules/${button.dataset.ruleDelete}`, 'DELETE'); toast('Deleted'); } catch (error) { toast(error.message); }
+    renderAlertRules();
+  }; });
 }
 
 const TRIGGER_LABELS = { new: 'New issue', regression: 'Recurs after being resolved', spike: 'Sudden spike' };

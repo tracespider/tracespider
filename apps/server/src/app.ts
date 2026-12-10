@@ -4,6 +4,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { formatAiContext, sanitizeEvent, type Issue, type IssueSort, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { deliver, parseRule, publicRule, ruleMatches, type AlertMessage, type AlertRule, type RuleTrigger } from './alert-rules.js';
 import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
 import { SecretBox } from './auth/crypto.js';
@@ -103,16 +104,28 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     ? new LocalArtifactStore(process.env.TRACESPIDER_ARTIFACT_DIR ?? '.tracespider/artifacts')
     : new DatabaseArtifactStore(store));
   const symbolicator = new SourceMapSymbolicator(artifacts, store);
-  const ingestQueue = new IngestQueue((projectId, events) => store.ingestBatch(projectId, events), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
-  /** Alert key → time until which the same alert is not sent again. Bounded, since issue IDs grow without limit. */
-  const alertCooldowns = new Map<string, number>();
-  const alertAllowed = (key: string, cooldownMs: number): boolean => {
+  const hasFrequencyRules = async (projectId: string) => (await store.listAlertRules(projectId)).some((rule) => rule.enabled && rule.config.frequency);
+  const ingestQueue = new IngestQueue(async (projectId, events) => store.ingestBatch(projectId, events, { minuteCounts: await hasFrequencyRules(projectId) }), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
+  /**
+   * Cooldowns are claimed in the database so several instances send each alert once. This bounded local copy of
+   * known claims saves the database write for hot issues that are already in cooldown.
+   */
+  const knownCooldowns = new Map<string, number>();
+  const alertAllowed = async (key: string, cooldownMs: number): Promise<boolean> => {
     const now = Date.now();
-    if ((alertCooldowns.get(key) ?? 0) > now) return false;
-    if (alertCooldowns.size >= 10_000) for (const [item, until] of alertCooldowns) if (until <= now) alertCooldowns.delete(item);
-    if (alertCooldowns.size >= 10_000) alertCooldowns.delete(alertCooldowns.keys().next().value!);
-    alertCooldowns.set(key, now + cooldownMs);
-    return true;
+    if ((knownCooldowns.get(key) ?? 0) > now) return false;
+    const allowed = await store.claimAlert(key, cooldownMs);
+    if (knownCooldowns.size >= 10_000) for (const [item, until] of knownCooldowns) if (until <= now) knownCooldowns.delete(item);
+    if (knownCooldowns.size >= 10_000) knownCooldowns.delete(knownCooldowns.keys().next().value!);
+    // A lost claim means another instance holds it; check again after at most a minute.
+    knownCooldowns.set(key, now + (allowed ? cooldownMs : Math.min(cooldownMs, 60_000)));
+    return allowed;
+  };
+  const issueLink = (projectId: string, issueId: string) => publicUrl ? `${publicUrl.replace(/\/$/, '')}/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}` : undefined;
+  const sendToRule = (rule: AlertRule, message: AlertMessage, request: FastifyRequest) => {
+    for (const channel of rule.channels) {
+      void deliver(channel, { ...message, rule: { id: rule.id, name: rule.name } }, { mailer }).catch((error) => request.log.warn({ error, rule: rule.id, channel: channel.type }, 'Alert rule delivery failed'));
+    }
   };
   const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
   const settingsProblem = (settings: Project['settings'] | undefined): string | null => {
@@ -132,7 +145,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     return value;
   };
 
-  const afterIngest = async (current: Project, event: TraceSpiderEvent, result: IngestResult, request: FastifyRequest) => {
+  const afterIngest = async (current: Project, event: TraceSpiderEvent, result: IngestResult, request: FastifyRequest, frequencyChecked: Set<string>) => {
     const issue = result.issue;
     if (!issue) return;
     const stored: StoredEvent = { ...event, project_id: current.id, issue_id: issue.id, received_at: result.receivedAt };
@@ -140,9 +153,24 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const isSpike = SPIKE_THRESHOLDS.some((threshold) => before < threshold && issue.event_count >= threshold)
       && Date.parse(issue.last_seen) - Date.parse(issue.first_seen) <= 5 * 60_000;
     const trigger = result.isRegression ? 'regression' : result.isNew ? 'new' : isSpike ? 'spike' : undefined;
-    if (trigger && alertAllowed(`${issue.id}:${trigger}`, (current.settings.alertCooldownMinutes ?? 5) * 60_000)) {
+    const settings = current.settings;
+    const legacyTarget = settings.alertWebhook?.url || (mailer && settings.emailAlerts?.recipients?.length);
+    if (trigger && legacyTarget && await alertAllowed(`project:${issue.id}:${trigger}`, (settings.alertCooldownMinutes ?? 5) * 60_000)) {
       void sendAlert(current, issue, stored, trigger).catch((error) => request.log.warn({ error }, 'Alert delivery failed'));
       if (mailer) void sendEmailAlert(mailer, current, issue, stored, trigger, publicUrl).catch((error) => request.log.warn({ error }, 'Alert email failed'));
+    }
+    const message: AlertMessage = { project: current, issue, event: stored, trigger: trigger ?? 'frequency', link: issueLink(current.id, issue.id) };
+    for (const rule of (await store.listAlertRules(current.id)).filter((item) => ruleMatches(item, issue))) {
+      const cooldown = rule.config.cooldownMinutes * 60_000;
+      if (trigger && rule.config.triggers.includes(trigger) && await alertAllowed(`rule:${rule.id}:${issue.id}:${trigger}`, cooldown)) sendToRule(rule, { ...message, trigger }, request);
+      const frequency = rule.config.frequency;
+      const checkKey = `${rule.id}:${issue.id}`;
+      if (!frequency || frequencyChecked.has(checkKey)) continue;
+      frequencyChecked.add(checkKey);
+      const key = `rule:${rule.id}:${issue.id}:frequency`;
+      if ((knownCooldowns.get(key) ?? 0) > Date.now()) continue;
+      const count = await store.recentEventCount(issue.id, new Date(Date.now() - (frequency.minutes - 1) * 60_000).toISOString());
+      if (count >= frequency.events && await alertAllowed(key, cooldown)) sendToRule(rule, { ...message, trigger: 'frequency' as RuleTrigger, count, frequency }, request);
     }
     if (!(result.isNew || result.isRegression) || !current.settings.autoAgent || !(options.agentEnabled || current.settings.agent?.command)) return;
     const minEvents = current.settings.agent?.minEvents ?? 1;
@@ -158,7 +186,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     for (const event of events) enrichEvent(event);
     await Promise.all(events.map((event) => symbolicator.symbolicate(event, current.id)));
     const results = await ingestQueue.enqueueMany(current.id, events);
-    for (const [index, result] of results.entries()) await afterIngest(current, events[index], result, request);
+    const frequencyChecked = new Set<string>();
+    for (const [index, result] of results.entries()) {
+      // Alerting problems must not turn stored events into a failed request that the SDK would retry.
+      try { await afterIngest(current, events[index], result, request, frequencyChecked); } catch (error) { request.log.warn({ error }, 'Alert evaluation failed'); }
+    }
     return results;
   };
 
@@ -449,6 +481,50 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const artifactGuard = auth.require('artifact:write');
   app.put('/api/v1/artifacts/:projectId/:release/:name', { preHandler: artifactGuard, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
   app.put('/api/v1/artifacts/:projectId/:release/*', { preHandler: artifactGuard, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
+  app.get('/api/v1/projects/:projectId/alert-rules', { preHandler: auth.require('project:read') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    return { rules: (await store.listAlertRules(current.id)).map(publicRule) };
+  });
+  app.post('/api/v1/projects/:projectId/alert-rules', { preHandler: auth.require('project:write') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    if ((await store.listAlertRules(current.id)).length >= 50) return reply.code(400).send({ error: 'A project can have at most 50 alert rules' });
+    const parsed = parseRule(request.body);
+    if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
+    const rule = await store.saveAlertRule(current.id, parsed);
+    await auth.audit(request, 'alert_rule.created', rule.id, { projectId: current.id, name: rule.name });
+    return reply.code(201).send({ rule: publicRule(rule) });
+  });
+  app.patch('/api/v1/projects/:projectId/alert-rules/:ruleId', { preHandler: auth.require('project:write') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const existing = await store.getAlertRule(current.id, (request.params as { ruleId: string }).ruleId);
+    if (!existing) return reply.code(404).send({ error: 'Alert rule not found' });
+    const parsed = parseRule(request.body, existing);
+    if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
+    const rule = await store.saveAlertRule(current.id, { ...parsed, id: existing.id });
+    await auth.audit(request, 'alert_rule.updated', rule.id, { projectId: current.id, name: rule.name });
+    return { rule: publicRule(rule) };
+  });
+  app.delete('/api/v1/projects/:projectId/alert-rules/:ruleId', { preHandler: auth.require('project:write') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const { ruleId } = request.params as { ruleId: string };
+    if (!await store.deleteAlertRule(current.id, ruleId)) return reply.code(404).send({ error: 'Alert rule not found' });
+    await auth.audit(request, 'alert_rule.deleted', ruleId, { projectId: current.id });
+    return reply.code(204).send();
+  });
+  // Sends a sample alert to each channel of the rule and reports what each one answered.
+  app.post('/api/v1/projects/:projectId/alert-rules/:ruleId/test', { preHandler: auth.require('project:write') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const rule = await store.getAlertRule(current.id, (request.params as { ruleId: string }).ruleId);
+    if (!rule) return reply.code(404).send({ error: 'Alert rule not found' });
+    const now = new Date().toISOString();
+    const issue: Issue = { id: 'test', project_id: current.id, fingerprint: 'test', title: 'TypeError: This is a test alert from TraceSpider', culprit: 'testAlert (src/alerts.ts)', level: 'error', status: 'unresolved', first_seen: now, last_seen: now, event_count: 1, affected_users: 1, last_event_id: 'test', environment: 'production' };
+    const event = { event_id: 'test', timestamp: now, platform: 'javascript', level: 'error', environment: 'production', sdk: { name: 'tracespider.test', version: '0' }, tags: {}, contexts: {}, breadcrumbs: [], project_id: current.id, issue_id: 'test', received_at: now } as StoredEvent;
+    const results = await Promise.all(rule.channels.map(async (channel) => {
+      try { await deliver(channel, { project: current, issue, event, trigger: 'new', rule: { id: rule.id, name: rule.name } }, { mailer }); return { channel: channel.id, type: channel.type, ok: true }; }
+      catch (error) { return { channel: channel.id, type: channel.type, ok: false, error: error instanceof Error ? error.message : String(error) }; }
+    }));
+    return { results };
+  });
   app.post('/api/v1/projects/:projectId/issues/:issueId/agent-runs', { preHandler: auth.require('agent:run') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     if (!options.agentEnabled && !current.settings.agent?.command) return reply.code(503).send({ error: 'Agent is disabled. Configure a project-level agent or TRACESPIDER_AGENT_ENABLED=true.' });

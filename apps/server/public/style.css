@@ -27,3 +27,6 @@ textarea{font:inherit;background:var(--panel);border:1px solid var(--line);borde
 .facet-label{position:relative;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.facet-value .number{position:relative;color:var(--text)}
 #issue-trend{margin-bottom:14px}
 @media(max-width:600px){.toolbar-right{flex-direction:column}.toolbar-right select{width:100%}.detail-actions select{max-width:none;width:100%}}
+.rule-create{margin-top:16px;border-top:1px solid var(--line);padding-top:14px}.rule-create summary{cursor:pointer;color:var(--text);font-size:13px;margin-bottom:12px}
+.rule-form{max-width:640px}.rule-form fieldset label:not(.check){display:grid;gap:6px;margin-top:8px}
+.inline-fields{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;color:var(--muted);font-size:12px}.inline-fields input{width:90px;padding:7px 9px}

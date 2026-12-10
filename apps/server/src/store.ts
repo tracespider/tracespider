@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import type { AlertChannel, AlertRule, AlertRuleConfig } from './alert-rules.js';
 import { migrate } from './migrations.js';
 import { likePattern, parseIssueQuery } from './search.js';
 import { eventTags } from './tags.js';
@@ -33,6 +34,7 @@ export class Store {
   private projectCache = new Map<string, ProjectCacheEntry>();
   private codec?: SecretCodec;
   private pruning?: Promise<PruneResult>;
+  private ruleCache = new Map<string, { value: AlertRule[]; expires: number }>();
   /**
    * Events of one issue stored in full per hour before sampling starts; 0 stores every event. Beyond the limit,
    * the k-th event of the hour is stored with probability limit/k, so storage grows with the logarithm of the volume
@@ -117,7 +119,8 @@ export class Store {
 
   ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> { return this.ingestBatch(projectId, [event]).then((results) => results[0]); }
 
-  async ingestBatch(projectId: string, events: TraceSpiderEvent[]): Promise<IngestResult[]> {
+  /** `minuteCounts` records arrivals per issue and minute, which frequency alert rules need. */
+  async ingestBatch(projectId: string, events: TraceSpiderEvent[], options: { minuteCounts?: boolean } = {}): Promise<IngestResult[]> {
     if (!events.length) return [];
     const receivedAt = new Date().toISOString();
     return this.db.transaction(async () => {
@@ -211,6 +214,9 @@ export class Store {
           await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES (?,?,?,?) ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`, [projectId, issueId, bucket, count]);
         }
         collectTags(tagCounts, issueId, group.map(({ event }) => event));
+        if (options.minuteCounts) {
+          await this.db.query('INSERT INTO issue_minute_stats (issue_id,minute_bucket,event_count) VALUES (?,?,?) ON CONFLICT(issue_id,minute_bucket) DO UPDATE SET event_count=issue_minute_stats.event_count+excluded.event_count', [issueId, receivedAt.slice(0, 16), group.length]);
+        }
       }
       await this.writeTags(projectId, tagCounts);
       return results;
@@ -431,6 +437,67 @@ export class Store {
     await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error='Worker stopped or timed out before completion.' WHERE status='running' AND started_at<?`, [new Date().toISOString(), before]);
   }
 
+  async listAlertRules(projectId: string): Promise<AlertRule[]> {
+    const cached = this.ruleCache.get(projectId);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM alert_rules WHERE project_id=? ORDER BY created_at', [projectId]);
+    const value = rows.map((row) => this.ruleFrom(row));
+    if (this.ruleCache.size >= 1000) this.ruleCache.delete(this.ruleCache.keys().next().value!);
+    this.ruleCache.set(projectId, { value, expires: Date.now() + 5000 });
+    return value;
+  }
+
+  async getAlertRule(projectId: string, id: string): Promise<AlertRule | null> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM alert_rules WHERE project_id=? AND id=?', [projectId, id]);
+    return rows[0] ? this.ruleFrom(rows[0]) : null;
+  }
+
+  async saveAlertRule(projectId: string, input: { id?: string; name: string; enabled: boolean; config: AlertRuleConfig; channels: AlertChannel[] }): Promise<AlertRule> {
+    const now = new Date().toISOString();
+    const channels = this.codec ? this.codec.encrypt(JSON.stringify(input.channels)) : JSON.stringify(input.channels);
+    let rows: Record<string, unknown>[];
+    if (input.id) {
+      rows = await this.db.query('UPDATE alert_rules SET name=?,enabled=?,config_json=?,channels_json=?,updated_at=? WHERE project_id=? AND id=? RETURNING *', [input.name, input.enabled ? 1 : 0, JSON.stringify(input.config), channels, now, projectId, input.id]);
+    } else {
+      rows = await this.db.query('INSERT INTO alert_rules (id,project_id,name,enabled,config_json,channels_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?) RETURNING *', [uuidV7(), projectId, input.name, input.enabled ? 1 : 0, JSON.stringify(input.config), channels, now, now]);
+    }
+    this.ruleCache.delete(projectId);
+    return this.ruleFrom(rows[0]);
+  }
+
+  async deleteAlertRule(projectId: string, id: string): Promise<boolean> {
+    const rows = await this.db.query('DELETE FROM alert_rules WHERE project_id=? AND id=? RETURNING id', [projectId, id]);
+    this.ruleCache.delete(projectId);
+    return rows.length > 0;
+  }
+
+  private ruleFrom(row: Record<string, unknown>): AlertRule {
+    const raw = text(row.channels_json);
+    let channels: AlertChannel[] = [];
+    // A rule whose channels cannot be decrypted (wrong TRACESPIDER_SECRET_KEY) keeps no channels and sends nothing.
+    try { channels = JSON.parse(raw.startsWith('[') ? raw : this.codec ? this.codec.decrypt(raw) : '[]'); } catch { channels = []; }
+    return {
+      id: text(row.id), project_id: text(row.project_id), name: text(row.name), enabled: Number(row.enabled) === 1 || row.enabled === true,
+      config: JSON.parse(text(row.config_json)), channels, created_at: text(row.created_at), updated_at: text(row.updated_at),
+    };
+  }
+
+  /**
+   * Claims an alert cooldown for all instances sharing the database. Returns true when no unexpired claim existed,
+   * which means this caller should send the alert.
+   */
+  async claimAlert(key: string, cooldownMs: number): Promise<boolean> {
+    const now = new Date();
+    const rows = await this.db.query('INSERT INTO alert_state (alert_key,until) VALUES (?,?) ON CONFLICT(alert_key) DO UPDATE SET until=excluded.until WHERE alert_state.until<=? RETURNING alert_key', [key.slice(0, 300), new Date(now.getTime() + cooldownMs).toISOString(), now.toISOString()]);
+    return rows.length > 0;
+  }
+
+  /** Events an issue received since `since` (an ISO time), counted per minute of arrival. */
+  async recentEventCount(issueId: string, since: string): Promise<number> {
+    const rows = await this.db.query<{ n: number }>('SELECT COALESCE(SUM(event_count),0) n FROM issue_minute_stats WHERE issue_id=? AND minute_bucket>=?', [issueId, since.slice(0, 16)]);
+    return Number(rows[0]?.n ?? 0);
+  }
+
   /** Decides which events of one issue batch are stored in full. The event at `forced` (one that creates or reopens the issue) always is. */
   private async sampleEvents(projectId: string, issueId: string, events: TraceSpiderEvent[], forced: number): Promise<boolean[]> {
     const limit = this.eventsPerIssueHour;
@@ -459,6 +526,9 @@ export class Store {
 
   private async pruneAll(eventsBefore: string, statsBefore: string): Promise<PruneResult> {
     const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0, issueTags: 0 };
+    // Minute counts only serve frequency rules (up to 24 hours) and cooldowns only matter until they expire.
+    await this.deleteInBatches('DELETE FROM issue_minute_stats WHERE (issue_id,minute_bucket) IN (SELECT issue_id,minute_bucket FROM issue_minute_stats WHERE minute_bucket<? LIMIT 2000) RETURNING issue_id', [new Date(Date.now() - 25 * 3600_000).toISOString().slice(0, 16)]);
+    await this.deleteInBatches('DELETE FROM alert_state WHERE alert_key IN (SELECT alert_key FROM alert_state WHERE until<? LIMIT 2000) RETURNING alert_key', [new Date().toISOString()]);
     result.events = await this.deleteInBatches('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000) RETURNING id', [eventsBefore]);
     for (const { id } of await this.db.query<{ id: string }>('SELECT id FROM projects')) {
       result.sessions += await this.deleteInBatches('DELETE FROM sessions WHERE project_id=? AND session_id IN (SELECT session_id FROM sessions WHERE project_id=? AND started_at<? LIMIT 2000) RETURNING session_id', [id, id, eventsBefore]);

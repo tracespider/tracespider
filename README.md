@@ -12,6 +12,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
 - **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
 - **Integrations**: Native SDK, Sentry Envelope, OTLP/JSON Logs, and an MCP server for triage and fix actions.
+- **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
 - **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issue search and sorting, per-issue charts and tag breakdowns, older events, stack traces, breadcrumbs, assignment and resolve options, AI log copy, and agent actions are served by the same process.
 - **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, scoped API tokens, an audit log, and a server-side CLI for recovery.
 - **Email**: Optional SMTP for email alerts, self-service password reset, and invitation emails.
@@ -119,6 +120,33 @@ On an issue's page (or with `PATCH /api/v1/projects/:id/issues/:issueId`), you c
 - **Ignore** it: `{"status": "ignored"}` keeps it ignored for good. `"ignoreUntil": {"minutes": 60, "events": 100, "users": 10}` (any combination) reopens it when the first condition is reached: the time passes, 100 more events arrive, or 10 more users are affected.
 
 Events that don't reopen an issue are still counted. A reopened issue sends the same alerts as a regression. Events that arrive late, such as from offline clients, are counted without replacing the issue's latest event, title, or release.
+
+## Alert rules
+
+Each project can have up to 50 alert rules, managed on the **Setup** page or with `GET/POST /api/v1/projects/:id/alert-rules` and `PATCH/DELETE .../alert-rules/:ruleId` (`project:write` to change them). A rule fires on any of its triggers:
+
+```json
+{
+  "name": "Production errors to #oncall",
+  "triggers": ["new", "regression"],
+  "frequency": { "events": 100, "minutes": 10 },
+  "levels": ["fatal", "error"],
+  "environments": ["production"],
+  "cooldownMinutes": 30,
+  "channels": [
+    { "type": "slack", "url": "https://hooks.slack.com/services/..." },
+    { "type": "email", "recipients": ["oncall@example.com"] }
+  ]
+}
+```
+
+- `triggers`: `new` (first event of an issue), `regression` (a resolved issue comes back, or an ignored one reaches its condition), and `spike` (an issue passes 10, 50, 100, 500, or 1,000 events within 5 minutes of first appearing).
+- `frequency`: an issue receives at least `events` events within `minutes` (1 to 1,440), counted by when they arrive.
+- `levels` and `environments` limit the rule to matching issues; empty means all.
+- `cooldownMinutes` (default 30): each rule alerts at most once per issue and trigger in this period. Cooldowns are stored in the database, so several instances send each alert once.
+- `channels`: `slack`, `teams`, `discord`, `feishu`, `dingtalk`, and `wecom` take the incoming webhook URL that the service gives you; their URLs must be on that service's own webhook host. `webhook` posts the JSON payload described under [HTTP API](#http-api) to any HTTP(S) URL. `webhook`, `feishu`, and `dingtalk` accept an optional signing `secret`. `email` needs SMTP.
+
+Channel URLs and secrets are encrypted with `TRACESPIDER_SECRET_KEY` and never returned; the API shows a masked target instead. To edit a rule without re-entering a URL, send the channel's `id` alone. `POST .../alert-rules/:ruleId/test` sends a sample alert to every channel and reports each one's result. Error text is escaped so it cannot add mentions or links to chat messages. The older `alertWebhook` and `emailAlerts` project settings keep working alongside rules.
 
 ## AI agent → draft PR
 
@@ -389,10 +417,11 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `GET .../issues/:issueId/stats?hours=168`: The issue's events per hour (up to 90 days).
 - `GET .../issues/:issueId/events/:eventId/ai`: AI Markdown; `?format=json` returns the structured event.
 - `PUT /api/v1/artifacts/:projectId/:release/:name`: Upload a source map; the name may include nested paths.
+- `GET/POST /api/v1/projects/:id/alert-rules`, `PATCH/DELETE .../alert-rules/:ruleId`, `POST .../alert-rules/:ruleId/test`: Alert rules; see [Alert rules](#alert-rules).
 - `POST .../issues/:issueId/agent-runs`, `GET .../agent-runs`: Agent jobs.
 - `GET /api/health`: Liveness plus database and agent status.
 
-Webhook JSON requests carry `X-TraceSpider-Timestamp` and `X-TraceSpider-Signature: sha256=...`. The signed content is `timestamp.body`, and the key is the project's `alertWebhook.secret`. The secret is encrypted with `TRACESPIDER_SECRET_KEY` before it is stored, and the API never returns it. Plaintext secrets left by earlier versions are encrypted automatically on startup. If the key file is lost or replaced, TraceSpider cannot decrypt the secret and stops sending that project's webhooks instead of sending unsigned alerts. Set `alertWebhook.secret` again to resume.
+Webhook JSON requests carry `X-TraceSpider-Timestamp` and `X-TraceSpider-Signature: sha256=...`. The signed content is `timestamp.body`, and the key is the project's `alertWebhook.secret` or the alert rule channel's `secret`. The body has `type` (`issue.new`, `issue.regression`, `issue.spike`, or `issue.frequency`), `project`, `issue`, and `event`; alert rule webhooks add `rule`, `link` (when `TRACESPIDER_PUBLIC_URL` is set), and, for frequency alerts, `frequency` with the `count` in the window. The secret is encrypted with `TRACESPIDER_SECRET_KEY` before it is stored, and the API never returns it. Plaintext secrets left by earlier versions are encrypted automatically on startup. If the key file is lost or replaced, TraceSpider cannot decrypt the secret and stops sending that project's webhooks instead of sending unsigned alerts. Set `alertWebhook.secret` again to resume.
 
 ## Design research and trade-offs
 
@@ -413,4 +442,4 @@ npm run bench   # Ingest throughput through the HTTP route, in process, on a tem
 TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
+`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
