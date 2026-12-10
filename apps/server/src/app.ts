@@ -4,14 +4,17 @@ import { gunzipSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { formatAiContext, sanitizeEvent, type Issue, type Project } from '@tracespider/core';
-import { sendAlert } from './alerts.js';
+import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
 import { SecretBox } from './auth/crypto.js';
-import { bootstrapAdmin, registerAuth } from './auth/routes.js';
+import { oidcConfigFromEnv, registerOidc, type OidcConfig } from './auth/oidc.js';
+import { registerPasskeys } from './auth/passkeys.js';
+import { bootstrapAdmin, registerAuth, validEmail } from './auth/routes.js';
 import { AuthStore } from './auth/store.js';
 import { assertLegacyToken, parseTrustProxy, resolveSecretKey, type TrustProxy } from './config.js';
 import { isInboundNoise, isLikelyExternalError } from './filters.js';
 import { IngestQueue } from './ingest-queue.js';
+import { createMailerFromEnv, type Mailer } from './mailer.js';
 import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
 import { RateLimiter } from './rate-limit.js';
@@ -32,6 +35,12 @@ export interface AppOptions {
   /** First owner created when no account exists; defaults to TRACESPIDER_ADMIN_EMAIL / TRACESPIDER_ADMIN_PASSWORD. */
   bootstrapAdmin?: { email?: string; password?: string; name?: string };
   publicUrl?: string;
+  /** Outgoing email; defaults to TRACESPIDER_SMTP_* settings. Pass null to disable. */
+  mailer?: Mailer | null;
+  /** OIDC single sign-on; defaults to TRACESPIDER_OIDC_* settings. Pass null to disable. */
+  oidc?: OidcConfig | null;
+  /** Allow email + password sign-in; defaults to TRACESPIDER_AUTH_PASSWORD_ENABLED (true). */
+  passwordLogin?: boolean;
   logger?: boolean;
   agentEnabled?: boolean;
   ingestPerMinute?: number;
@@ -47,10 +56,13 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const trustProxy = options.trustProxy ?? parseTrustProxy(process.env.TRACESPIDER_TRUST_PROXY);
   const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy }) as unknown as FastifyInstance & { store: Store };
   const store = options.store ?? createStore(options.databaseUrl);
+  const secrets = new SecretBox(secret.key);
+  store.useSecretCodec(secrets);
   await store.init();
+  const encrypted = await store.encryptStoredSecrets();
+  if (encrypted) app.log.info(`Encrypted alert webhook secrets of ${encrypted} project(s) at rest`);
   app.store = store;
   const authStore = new AuthStore(store.db);
-  const secrets = new SecretBox(secret.key);
   if ('path' in secret && secret.path) app.log.info(`Using secret key file ${secret.path}. Back it up with the database; two-factor secrets cannot be decrypted without it.`);
   if (legacyToken) app.log.warn('TRACESPIDER_API_TOKEN is deprecated and grants full access. Migrate to scoped API tokens.');
   const admin = options.bootstrapAdmin ?? { email: process.env.TRACESPIDER_ADMIN_EMAIL, password: process.env.TRACESPIDER_ADMIN_PASSWORD, name: process.env.TRACESPIDER_ADMIN_NAME };
@@ -62,7 +74,18 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   if (publicUrl?.startsWith('http://') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(publicUrl)) {
     app.log.warn('TRACESPIDER_PUBLIC_URL uses plain HTTP. Serve TraceSpider over HTTPS so session cookies are marked Secure.');
   }
-  const auth = registerAuth(app, { store, authStore, secrets, legacyToken, publicUrl });
+  const mailer = options.mailer === undefined ? createMailerFromEnv() : options.mailer ?? undefined;
+  if (mailer && !publicUrl) app.log.warn('SMTP is configured but TRACESPIDER_PUBLIC_URL is not. Password reset and invite emails are disabled because their links need a trusted public address.');
+  const oidc = options.oidc === undefined ? oidcConfigFromEnv() : options.oidc ?? undefined;
+  if (oidc && !publicUrl) throw new Error('TRACESPIDER_PUBLIC_URL is required for single sign-on; it determines the OIDC redirect URI.');
+  const passwordLogin = options.passwordLogin ?? process.env.TRACESPIDER_AUTH_PASSWORD_ENABLED !== 'false';
+  if (!passwordLogin && !oidc) throw new Error('TRACESPIDER_AUTH_PASSWORD_ENABLED=false requires OIDC single sign-on to be configured.');
+  const auth = registerAuth(app, { store, authStore, secrets, legacyToken, publicUrl, mailer, passwordLogin });
+  registerPasskeys(app, { authStore, internals: auth.internals, secrets, publicUrl });
+  if (oidc) {
+    registerOidc(app, { config: oidc, authStore, internals: auth.internals, secrets, publicUrl: publicUrl! });
+    app.log.info(`OIDC single sign-on enabled (${oidc.issuer}); redirect URI: ${publicUrl!.replace(/\/$/, '')}/api/v1/auth/oidc/callback`);
+  }
   const authPrune = setInterval(() => { void authStore.prune().catch((error) => app.log.warn(error)); }, 3600_000);
   authPrune.unref();
   const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.TRACESPIDER_INGEST_PER_MINUTE ?? 600));
@@ -73,6 +96,16 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const ingestQueue = new IngestQueue((projectId, events) => store.ingestBatch(projectId, events), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
   const alertTimes = new Map<string, number>();
   const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
+  const settingsProblem = (settings: Project['settings'] | undefined): string | null => {
+    const email = settings?.emailAlerts;
+    if (email === undefined || email === null) return null;
+    if (typeof email !== 'object' || !Array.isArray(email.recipients)) return 'emailAlerts.recipients must be an array of email addresses';
+    if (email.recipients.length > 20) return 'emailAlerts supports at most 20 recipients';
+    if (email.recipients.some((item) => typeof item !== 'string' || !validEmail(item.trim().toLowerCase()))) return 'emailAlerts.recipients contains an invalid email address';
+    if (email.triggers !== undefined && (!Array.isArray(email.triggers) || email.triggers.some((item) => !['new', 'regression', 'spike'].includes(item)))) return 'emailAlerts.triggers may only contain new, regression and spike';
+    email.recipients = [...new Set(email.recipients.map((item) => item.trim().toLowerCase()))];
+    return null;
+  };
   const project = async (request: FastifyRequest, reply: FastifyReply): Promise<Project | undefined> => {
     const { projectId } = request.params as { projectId: string };
     const value = await store.getProject(projectId);
@@ -93,6 +126,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       if (trigger && Date.now() - (alertTimes.get(alertKey) ?? 0) >= cooldown) {
         alertTimes.set(alertKey, Date.now());
         void sendAlert(current, issue, stored, trigger).catch((error) => request.log.warn({ error }, 'Alert delivery failed'));
+        if (mailer) void sendEmailAlert(mailer, current, issue, stored, trigger, publicUrl).catch((error) => request.log.warn({ error }, 'Alert email failed'));
       }
       const minEvents = current.settings.agent?.minEvents ?? 1;
       const maxPerHour = current.settings.agent?.maxPerHour ?? 5;
@@ -236,6 +270,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (request.principal!.projectIds) return reply.code(403).send({ error: 'Project-restricted tokens cannot create projects', code: 'forbidden' });
     if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
     if (!body?.name?.trim()) return reply.code(400).send({ error: 'name is required' });
+    const problem = settingsProblem(body.settings);
+    if (problem) return reply.code(400).send({ error: problem });
     const created = await store.createProject(body.name.trim().slice(0, 128), body.settings);
     await auth.audit(request, 'project.created', created.id, { name: created.name });
     return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl) });
@@ -244,6 +280,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const current = await project(request, reply); if (!current) return;
     const body = request.body as { name?: string; settings?: Project['settings'] };
     if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
+    const problem = settingsProblem(body?.settings);
+    if (problem) return reply.code(400).send({ error: problem });
     const updated = await store.updateProject(current.id, body);
     await auth.audit(request, 'project.updated', current.id, { name: body?.name, settings: body?.settings ? Object.keys(body.settings) : undefined });
     return { project: publicProject(updated!) };

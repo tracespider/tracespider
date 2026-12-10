@@ -12,7 +12,7 @@ Commands:
   list                                   List accounts
   create --email <email> --name <name> [--role owner|admin|member|viewer] [--password-stdin]
   reset-password --email <email> [--password-stdin]
-  reset-2fa --email <email>              Remove two-factor authentication (lost device)
+  reset-2fa --email <email>              Remove two-factor authentication and passkeys (lost device)
 
 Without --password-stdin a strong random password is generated and printed once.
 Uses TRACESPIDER_DATABASE_URL like the server.`;
@@ -60,9 +60,10 @@ export async function runUserCommand(argv: string[]): Promise<number> {
     if (command === 'reset-2fa') {
       await auth.updateUser(user.id, { totp_secret: null, totp_pending_secret: null, totp_enabled_at: null, totp_last_step: null });
       await auth.deleteRecoveryCodes(user.id);
+      await auth.deleteUserPasskeys(user.id);
       await auth.deleteUserSessions(user.id);
       await auth.audit({ actorUserId: null, actor: 'cli', action: 'auth.2fa_reset', target: email });
-      console.log(`Two-factor authentication removed for ${email}.`);
+      console.log(`Two-factor authentication and passkeys removed for ${email}.`);
       return 0;
     }
     console.error(USAGE);

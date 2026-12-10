@@ -39,6 +39,41 @@ const migrations: Migration[] = [
       'CREATE TABLE IF NOT EXISTS instance_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)',
     ],
   },
+  {
+    id: 2,
+    name: 'password_resets',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS password_resets (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,expires_at TEXT NOT NULL,used_at TEXT,ip TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS password_resets_user ON password_resets(user_id)',
+      // How the session was established (password, oidc, passkey); NULL rows predate this column and were password logins.
+      'ALTER TABLE auth_sessions ADD COLUMN method TEXT',
+    ],
+  },
+  {
+    id: 3,
+    name: 'user_identities',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS user_identities (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,issuer TEXT NOT NULL,subject TEXT NOT NULL,
+        email TEXT,created_at TEXT NOT NULL,last_login_at TEXT,UNIQUE(issuer,subject)
+      )`,
+      'CREATE INDEX IF NOT EXISTS user_identities_user ON user_identities(user_id)',
+    ],
+  },
+  {
+    id: 4,
+    name: 'passkeys',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS passkeys (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,public_key TEXT NOT NULL,counter INTEGER NOT NULL,
+        transports TEXT,name TEXT NOT NULL,device_type TEXT,backed_up INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,last_used_at TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

@@ -14,6 +14,10 @@
 - 新增审计日志，记录登录、两步验证、Token、成员、项目、Issue 状态和 Agent 触发等操作。
 - 新增 `tracespider user list|create|reset-password|reset-2fa` 命令，用于服务器端创建账号、找回密码和重置两步验证。
 - 新增 `TRACESPIDER_SECRET_KEY`、`TRACESPIDER_TRUST_PROXY`、`TRACESPIDER_ADMIN_EMAIL`/`TRACESPIDER_ADMIN_PASSWORD` 配置项，以及数据库版本化迁移。
+- 新增可选 SMTP 邮件：项目级邮件告警、通过邮件自助找回密码、自动发送邀请邮件，以及所有者可用的测试邮件。
+- 新增 OIDC 单点登录，支持按邮箱域名自动注册、接受邀请、按身份提供方的组同步角色，并可通过 `TRACESPIDER_AUTH_PASSWORD_ENABLED=false` 只允许单点登录。
+- 新增通行密钥（Passkey）免密码登录，以及在账号安全页添加和删除通行密钥。
+- 告警邮件中的 Issue 链接可直接打开对应 Issue 详情。
 
 - 新增 Sentry Envelope、OTLP/JSON Logs 和 MCP Server 接入。
 - 新增 Release Health 无崩溃会话率、入站噪声过滤、突增告警和告警冷却期。
@@ -27,6 +31,7 @@
 ### Changed
 
 - Dashboard 改为账号登录，不再在浏览器中保存管理 Token。
+- 开启“要求两步验证”后，只有密码登录的会话需要先绑定两步验证；单点登录和通行密钥登录不受此限制。
 - 修改项目的 Agent 配置需要 `agent:configure` 权限，只有所有者拥有。
 - 默认不再信任 `X-Forwarded-*` 请求头；在反向代理后运行时需设置 `TRACESPIDER_TRUST_PROXY` 和 `TRACESPIDER_PUBLIC_URL`。
 
@@ -66,6 +71,8 @@
 - 所有响应增加 CSP、`X-Frame-Options`、`Referrer-Policy` 等安全头，API 响应禁止缓存，HTTPS 下启用 HSTS。
 - 生产环境拒绝使用少于 32 位或等于开发默认值的 `TRACESPIDER_API_TOKEN` 启动。
 - Agent 运行记录只把 `https://` 地址渲染为链接。
+- 项目告警 Webhook 的签名密钥改为加密存储，旧的明文密钥在启动时自动加密；密钥无法解密时不再发送未签名的 Webhook。
+- 管理员或 CLI 重置两步验证时会一并删除该用户的通行密钥。
 
 - Agent 子进程不再继承数据库 URL、管理 API Token 等宿主机敏感环境变量，仅允许显式白名单。
 - Agent 提示词使用随机边界标记不可信错误日志，禁止执行日志中的命令或访问其中的 URL。

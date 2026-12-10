@@ -7,12 +7,15 @@ export interface UserRecord {
   totp_secret: string | null; totp_pending_secret: string | null; totp_enabled_at: string | null; totp_last_step: number | null;
   disabled_at: string | null; created_at: string; updated_at: string;
 }
-export interface SessionRecord { id: string; user_id: string; mfa_pending: boolean; created_at: string; last_seen_at: string; expires_at: string }
+export type SessionMethod = 'password' | 'oidc' | 'passkey';
+export interface SessionRecord { id: string; user_id: string; mfa_pending: boolean; method: SessionMethod; created_at: string; last_seen_at: string; expires_at: string }
 export interface InviteRecord { id: string; email: string; role: Role; created_by: string | null; created_at: string; expires_at: string; accepted_at: string | null; revoked_at: string | null }
 export interface ApiTokenRecord {
   id: string; user_id: string; name: string; token_prefix: string; scopes: Permission[]; project_ids: string[] | null;
   created_at: string; expires_at: string | null; last_used_at: string | null; revoked_at: string | null;
 }
+export interface IdentityRecord { id: string; user_id: string; issuer: string; subject: string; email: string | null; created_at: string; last_login_at: string | null }
+export interface PasskeyRecord { id: string; user_id: string; public_key: string; counter: number; transports: string[]; name: string; device_type: string | null; backed_up: boolean; created_at: string; last_used_at: string | null }
 export interface AuditEntry { id: string; actor_user_id: string | null; actor: string; action: string; target: string | null; ip: string | null; created_at: string; metadata: Record<string, unknown> | null }
 
 type Row = Record<string, unknown>;
@@ -83,20 +86,20 @@ export class AuthStore {
     });
   }
 
-  async createSession(userId: string, input: { tokenHash: string; mfaPending: boolean; expiresAt: string; ip?: string; userAgent?: string }): Promise<string> {
+  async createSession(userId: string, input: { tokenHash: string; mfaPending: boolean; method: SessionMethod; expiresAt: string; ip?: string; userAgent?: string }): Promise<string> {
     const id = uuidV7(); const now = new Date().toISOString();
-    await this.db.query('INSERT INTO auth_sessions (id,user_id,token_hash,mfa_pending,created_at,last_seen_at,expires_at,ip,user_agent) VALUES (?,?,?,?,?,?,?,?,?)', [
-      id, userId, input.tokenHash, input.mfaPending ? 1 : 0, now, now, input.expiresAt, input.ip ?? null, input.userAgent?.slice(0, 256) ?? null,
+    await this.db.query('INSERT INTO auth_sessions (id,user_id,token_hash,mfa_pending,method,created_at,last_seen_at,expires_at,ip,user_agent) VALUES (?,?,?,?,?,?,?,?,?,?)', [
+      id, userId, input.tokenHash, input.mfaPending ? 1 : 0, input.method, now, now, input.expiresAt, input.ip ?? null, input.userAgent?.slice(0, 256) ?? null,
     ]);
     return id;
   }
 
   async getSession(tokenHash: string): Promise<{ session: SessionRecord; user: UserRecord } | null> {
-    const rows = await this.db.query<Row>(`SELECT s.id session_id,s.mfa_pending,s.created_at session_created_at,s.last_seen_at,s.expires_at,u.* FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, [tokenHash]);
+    const rows = await this.db.query<Row>(`SELECT s.id session_id,s.mfa_pending,s.method session_method,s.created_at session_created_at,s.last_seen_at,s.expires_at,u.* FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, [tokenHash]);
     const row = rows[0];
     if (!row) return null;
     return {
-      session: { id: String(row.session_id), user_id: String(row.id), mfa_pending: Number(row.mfa_pending) === 1, created_at: String(row.session_created_at), last_seen_at: String(row.last_seen_at), expires_at: String(row.expires_at) },
+      session: { id: String(row.session_id), user_id: String(row.id), mfa_pending: Number(row.mfa_pending) === 1, method: (row.session_method ?? 'password') as SessionMethod, created_at: String(row.session_created_at), last_seen_at: String(row.last_seen_at), expires_at: String(row.expires_at) },
       user: userFrom(row),
     };
   }
@@ -125,6 +128,26 @@ export class AuthStore {
 
   async deleteRecoveryCodes(userId: string): Promise<void> { await this.db.query('DELETE FROM recovery_codes WHERE user_id=?', [userId]); }
 
+  async createPasswordReset(userId: string, input: { tokenHash: string; expiresAt: string; ip?: string }): Promise<void> {
+    await this.db.transaction(async () => {
+      // Only the newest link stays valid.
+      await this.db.query('UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL', [new Date().toISOString(), userId]);
+      await this.db.query('INSERT INTO password_resets (id,user_id,token_hash,created_at,expires_at,ip) VALUES (?,?,?,?,?,?)', [uuidV7(), userId, input.tokenHash, new Date().toISOString(), input.expiresAt, input.ip ?? null]);
+    });
+  }
+
+  /** Marks the reset token used and returns its user id; null when unknown, expired, or already used. */
+  async consumePasswordReset(tokenHash: string): Promise<string | null> {
+    const now = new Date().toISOString();
+    const rows = await this.db.query<{ user_id: string }>('UPDATE password_resets SET used_at=? WHERE token_hash=? AND used_at IS NULL AND expires_at>? RETURNING user_id', [now, tokenHash, now]);
+    return rows[0] ? String(rows[0].user_id) : null;
+  }
+
+  async getPasswordResetUser(tokenHash: string): Promise<string | null> {
+    const rows = await this.db.query<{ user_id: string }>('SELECT user_id FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?', [tokenHash, new Date().toISOString()]);
+    return rows[0] ? String(rows[0].user_id) : null;
+  }
+
   async createInvite(input: { email: string; role: Role; tokenHash: string; createdBy: string | null; expiresAt: string }): Promise<InviteRecord> {
     const id = uuidV7(); const now = new Date().toISOString();
     await this.db.query('INSERT INTO invites (id,email,role,token_hash,created_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?)', [id, input.email, input.role, input.tokenHash, input.createdBy, now, input.expiresAt]);
@@ -144,8 +167,13 @@ export class AuthStore {
     return (await this.db.query<{ id: string }>('UPDATE invites SET revoked_at=? WHERE id=? AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id', [new Date().toISOString(), id])).length > 0;
   }
 
+  async getPendingInviteByEmail(email: string): Promise<InviteRecord | null> {
+    const rows = await this.db.query<Row>('SELECT * FROM invites WHERE email=? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at>? ORDER BY created_at DESC LIMIT 1', [email, new Date().toISOString()]);
+    return rows[0] ? inviteFrom(rows[0]) : null;
+  }
+
   /** Consumes the invite and creates its account atomically; returns null if the invite was already used. */
-  async acceptInvite(invite: InviteRecord, input: { name: string; passwordHash: string }): Promise<UserRecord | null> {
+  async acceptInvite(invite: InviteRecord, input: { name: string; passwordHash: string | null }): Promise<UserRecord | null> {
     return this.db.transaction(async () => {
       if (await this.getUserByEmail(invite.email)) return null;
       const claimed = await this.db.query<{ id: string }>('UPDATE invites SET accepted_at=? WHERE id=? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at>? RETURNING id', [new Date().toISOString(), invite.id, new Date().toISOString()]);
@@ -153,6 +181,52 @@ export class AuthStore {
       return this.insertUser({ email: invite.email, name: input.name, passwordHash: input.passwordHash, role: invite.role });
     });
   }
+
+  async getUserByIdentity(issuer: string, subject: string): Promise<UserRecord | null> {
+    const rows = await this.db.query<Row>('SELECT u.* FROM user_identities i JOIN users u ON u.id=i.user_id WHERE i.issuer=? AND i.subject=?', [issuer, subject]);
+    return rows[0] ? userFrom(rows[0]) : null;
+  }
+
+  async linkIdentity(userId: string, input: { issuer: string; subject: string; email: string | null }): Promise<void> {
+    await this.db.query('INSERT INTO user_identities (id,user_id,issuer,subject,email,created_at,last_login_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(issuer,subject) DO NOTHING', [uuidV7(), userId, input.issuer, input.subject, input.email, new Date().toISOString(), new Date().toISOString()]);
+  }
+
+  async touchIdentity(issuer: string, subject: string, email: string | null): Promise<void> {
+    await this.db.query('UPDATE user_identities SET last_login_at=?,email=COALESCE(?,email) WHERE issuer=? AND subject=?', [new Date().toISOString(), email, issuer, subject]);
+  }
+
+  async listIdentities(userId: string): Promise<IdentityRecord[]> {
+    return (await this.db.query<Row>('SELECT * FROM user_identities WHERE user_id=? ORDER BY created_at', [userId])).map((row) => ({
+      id: String(row.id), user_id: String(row.user_id), issuer: String(row.issuer), subject: String(row.subject), email: optional(row.email), created_at: String(row.created_at), last_login_at: optional(row.last_login_at),
+    }));
+  }
+
+  async deleteIdentities(userId: string): Promise<void> { await this.db.query('DELETE FROM user_identities WHERE user_id=?', [userId]); }
+
+  async createPasskey(input: Omit<PasskeyRecord, 'created_at' | 'last_used_at'>): Promise<void> {
+    await this.db.query('INSERT INTO passkeys (id,user_id,public_key,counter,transports,name,device_type,backed_up,created_at) VALUES (?,?,?,?,?,?,?,?,?)', [
+      input.id, input.user_id, input.public_key, input.counter, JSON.stringify(input.transports), input.name, input.device_type, input.backed_up ? 1 : 0, new Date().toISOString(),
+    ]);
+  }
+
+  async getPasskey(id: string): Promise<PasskeyRecord | null> {
+    const rows = await this.db.query<Row>('SELECT * FROM passkeys WHERE id=?', [id]);
+    return rows[0] ? passkeyFrom(rows[0]) : null;
+  }
+
+  async listPasskeys(userId: string): Promise<PasskeyRecord[]> {
+    return (await this.db.query<Row>('SELECT * FROM passkeys WHERE user_id=? ORDER BY created_at', [userId])).map(passkeyFrom);
+  }
+
+  async usePasskey(id: string, counter: number): Promise<void> {
+    await this.db.query('UPDATE passkeys SET counter=?,last_used_at=? WHERE id=?', [counter, new Date().toISOString(), id]);
+  }
+
+  async deletePasskey(id: string, userId: string): Promise<boolean> {
+    return (await this.db.query<{ id: string }>('DELETE FROM passkeys WHERE id=? AND user_id=? RETURNING id', [id, userId])).length > 0;
+  }
+
+  async deleteUserPasskeys(userId: string): Promise<void> { await this.db.query('DELETE FROM passkeys WHERE user_id=?', [userId]); }
 
   async createApiToken(input: { userId: string; name: string; tokenPrefix: string; tokenHash: string; scopes: Permission[]; projectIds: string[] | null; expiresAt: string | null }): Promise<ApiTokenRecord> {
     const id = uuidV7(); const now = new Date().toISOString();
@@ -211,6 +285,7 @@ export class AuthStore {
     const now = new Date().toISOString();
     await this.db.query('DELETE FROM auth_sessions WHERE expires_at<?', [now]);
     await this.db.query('DELETE FROM invites WHERE expires_at<? AND accepted_at IS NULL', [new Date(Date.now() - 30 * 86400_000).toISOString()]);
+    await this.db.query('DELETE FROM password_resets WHERE expires_at<?', [new Date(Date.now() - 86400_000).toISOString()]);
   }
 
   private async lock(): Promise<void> {
@@ -235,6 +310,13 @@ function inviteFrom(row: Row): InviteRecord {
   return {
     id: String(row.id), email: String(row.email), role: isRole(row.role) ? row.role : 'viewer', created_by: optional(row.created_by), created_at: String(row.created_at),
     expires_at: String(row.expires_at), accepted_at: optional(row.accepted_at), revoked_at: optional(row.revoked_at),
+  };
+}
+
+function passkeyFrom(row: Row): PasskeyRecord {
+  return {
+    id: String(row.id), user_id: String(row.user_id), public_key: String(row.public_key), counter: Number(row.counter), transports: row.transports ? JSON.parse(String(row.transports)) : [],
+    name: String(row.name), device_type: optional(row.device_type), backed_up: Number(row.backed_up) === 1, created_at: String(row.created_at), last_used_at: optional(row.last_used_at),
   };
 }
 

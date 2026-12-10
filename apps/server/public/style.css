@@ -11,3 +11,6 @@ label.check{display:flex!important;align-items:center;gap:8px;color:var(--text);
 @media(max-width:900px){.audit-row{grid-template-columns:1fr 1fr}.list-row{flex-direction:column;align-items:flex-start}}
 .card p.issue-meta,.auth-card p.issue-meta,.notice .issue-meta{white-space:normal}
 main{margin:0 auto}
+textarea{font:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;color:var(--text);padding:10px 12px;outline:none;width:100%;resize:vertical}textarea:focus{border-color:#718b51}.card h3.subhead{margin-top:22px}
+.alt-login{display:grid;gap:10px;margin-top:20px}.button-link{display:block;text-align:center;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:7px;padding:11px 16px;text-decoration:none;font-weight:600}.button-link:hover{border-color:#718b51}
+#forgot-link{margin-top:14px}

@@ -73,6 +73,8 @@ export interface Project {
     allowedOrigins?: string[];
     sampleRate?: number;
     alertWebhook?: { url: string; secret?: string; triggers?: Array<'new' | 'regression' | 'spike'> };
+    /** Email alerts; requires SMTP on the server. Defaults to all triggers. */
+    emailAlerts?: { recipients: string[]; triggers?: Array<'new' | 'regression' | 'spike'> };
     alertCooldownMinutes?: number;
     autoAgent?: boolean;
     inboundFilters?: boolean;

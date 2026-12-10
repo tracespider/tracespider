@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { renderSVG } from 'uqr';
+import type { Mailer } from '../mailer.js';
 import { FailureLimiter } from '../rate-limit.js';
 import type { Store } from '../store.js';
 import {
   generateRecoveryCodes, hashPassword, needsRehash, normalizeCode, randomToken, safeEqual, sha256, totpUri, verifyPassword, verifyTotp, SecretBox,
 } from './crypto.js';
 import { isRole, PERMISSIONS, rolePermissions, TOKEN_SCOPES, type Permission, type Role } from './permissions.js';
-import type { ApiTokenRecord, AuthStore, InviteRecord, UserRecord } from './store.js';
+import type { ApiTokenRecord, AuthStore, InviteRecord, SessionMethod, UserRecord } from './store.js';
 
 export interface Principal {
   kind: 'session' | 'token' | 'legacy';
@@ -19,6 +20,8 @@ export interface Principal {
   tokenId?: string;
   mfaPending?: boolean;
   mfaSetupRequired?: boolean;
+  sessionMethod?: SessionMethod;
+  sessionCreatedAt?: string;
   label: string;
 }
 
@@ -32,6 +35,23 @@ export interface AuthOptions {
   secrets: SecretBox;
   legacyToken?: string;
   publicUrl?: string;
+  mailer?: Mailer;
+  /** False when only SSO / passkeys may be used to sign in. The first-run setup still uses a password. */
+  passwordLogin?: boolean;
+}
+
+/** Helpers shared with the OIDC and passkey modules. */
+export interface AuthInternals {
+  startSession(request: FastifyRequest, reply: FastifyReply, user: UserRecord, options: { method: SessionMethod; mfaPending?: boolean }): Promise<string>;
+  sessionPrincipal(request: FastifyRequest): Promise<Principal | null>;
+  userCount(): Promise<number>;
+  auditAs(request: FastifyRequest, user: UserRecord | null, action: string, target?: string | null, metadata?: Record<string, unknown>): Promise<void>;
+  rejectCrossSite(request: FastifyRequest, reply: FastifyReply): boolean;
+  limited(reply: FastifyReply, limiter: FailureLimiter, key: string): boolean;
+  /** Session-only guard for changes to one's own account. */
+  selfGuard: Guard;
+  publicUser(user: UserRecord): ReturnType<typeof publicUser>;
+  addSessionInfo(extend: () => Promise<Record<string, unknown>>): void;
 }
 
 export type Guard = (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
@@ -45,12 +65,22 @@ const SESSION_IDLE_MS = 7 * 86400_000;
 const SESSION_MAX_MS = 30 * 86400_000;
 const MFA_PENDING_MS = 10 * 60_000;
 const INVITE_MS = 7 * 86400_000;
+const PASSWORD_RESET_MS = 60 * 60_000;
 const TOUCH_INTERVAL_MS = 60_000;
 const REQUIRE_2FA = 'require_2fa';
 const CSRF_ERROR = 'Cross-site request blocked. Behind a reverse proxy, set TRACESPIDER_PUBLIC_URL to the public address.';
 
-export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
-  const { authStore, secrets, legacyToken, publicUrl, store } = options;
+export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth & { internals: AuthInternals } {
+  const { authStore, secrets, legacyToken, publicUrl, store, mailer } = options;
+  const passwordLogin = options.passwordLogin ?? true;
+  const publicBase = publicUrl?.replace(/\/$/, '');
+  // Emailed links must never be built from the request Host header, or an attacker could redirect reset tokens to their own domain.
+  const emailLinks = Boolean(mailer && publicBase);
+  const passwordReset = emailLinks && passwordLogin;
+  const PASSWORD_DISABLED = 'Password sign-in is disabled on this instance. Use single sign-on.';
+  const resetByIp = new FailureLimiter(10, 15 * 60_000);
+  const resetByEmail = new FailureLimiter(3, 60 * 60_000);
+  const sessionExtensions: Array<() => Promise<Record<string, unknown>>> = [];
   const publicOrigin = publicUrl ? new URL(publicUrl).origin : undefined;
   const loginByIp = new FailureLimiter(50, 15 * 60_000);
   const loginByAccountIp = new FailureLimiter(10, 15 * 60_000);
@@ -105,10 +135,10 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
   };
   const unsafeMethod = (request: FastifyRequest) => !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
 
-  const startSession = async (request: FastifyRequest, reply: FastifyReply, user: UserRecord, mfaPending: boolean) => {
+  const startSession: AuthInternals['startSession'] = async (request, reply, user, { method, mfaPending = false }) => {
     const token = randomToken();
     const ttl = mfaPending ? MFA_PENDING_MS : SESSION_MAX_MS;
-    const sessionId = await authStore.createSession(user.id, { tokenHash: sha256(token), mfaPending, expiresAt: new Date(Date.now() + ttl).toISOString(), ip: request.ip, userAgent: request.headers['user-agent'] });
+    const sessionId = await authStore.createSession(user.id, { tokenHash: sha256(token), mfaPending, method, expiresAt: new Date(Date.now() + ttl).toISOString(), ip: request.ip, userAgent: request.headers['user-agent'] });
     setSessionCookie(request, reply, token, ttl);
     return sessionId;
   };
@@ -124,9 +154,11 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
       await authStore.deleteSession(session.id);
       return null;
     }
-    if (session.mfa_pending) return { kind: 'session', user, permissions: new Set(), sessionId: session.id, mfaPending: true, label: user.email };
+    if (session.mfa_pending) return { kind: 'session', user, permissions: new Set(), sessionId: session.id, mfaPending: true, sessionMethod: session.method, label: user.email };
     if (now - Date.parse(session.last_seen_at) > TOUCH_INTERVAL_MS) await authStore.touchSession(session.id);
-    return { kind: 'session', user, permissions: rolePermissions(user.role), sessionId: session.id, mfaSetupRequired: !user.totp_enabled_at && await require2fa(), label: user.email };
+    // Local 2FA protects password sign-ins. SSO relies on the identity provider's MFA, and a passkey already is a second factor.
+    const mfaSetupRequired = session.method === 'password' && !user.totp_enabled_at && await require2fa();
+    return { kind: 'session', user, permissions: rolePermissions(user.role), sessionId: session.id, mfaSetupRequired, sessionMethod: session.method, sessionCreatedAt: session.created_at, label: user.email };
   };
 
   const bearerPrincipal = async (token: string): Promise<Principal | null> => {
@@ -203,6 +235,11 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     require2fa: await require2fa(),
     user: principal?.user && !principal.mfaPending ? publicUser(principal.user) : null,
     permissions: principal && !principal.mfaPending ? [...principal.permissions] : [],
+    sessionMethod: principal && !principal.mfaPending ? principal.sessionMethod ?? null : null,
+    passwordReset,
+    passwordLogin,
+    inviteEmails: emailLinks,
+    ...Object.assign({}, ...await Promise.all(sessionExtensions.map((extend) => extend()))),
   });
 
   // ---- Public authentication flow ----
@@ -221,13 +258,14 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     const user = await authStore.createFirstOwner({ email: input.email, name: input.name, passwordHash: await hashPassword(input.password) });
     if (!user) return reply.code(409).send({ error: 'Setup is already complete' });
     hasUsers = true;
-    await startSession(request, reply, user, false);
+    await startSession(request, reply, user, { method: 'password' });
     await auditAs(request, user, 'user.setup', user.email);
-    return reply.code(201).send(await sessionPayload({ kind: 'session', user, permissions: rolePermissions(user.role), label: user.email }));
+    return reply.code(201).send(await sessionPayload({ kind: 'session', user, permissions: rolePermissions(user.role), sessionMethod: 'password', label: user.email }));
   });
 
   app.post('/api/v1/auth/login', async (request, reply) => {
     if (rejectCrossSite(request, reply)) return;
+    if (!passwordLogin) return reply.code(403).send({ error: PASSWORD_DISABLED, code: 'password_disabled' });
     const body = (request.body ?? {}) as { email?: string; password?: string };
     const email = normalizeEmail(body.email);
     const password = typeof body.password === 'string' ? body.password : '';
@@ -245,7 +283,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     loginByAccountIp.reset(accountIp);
     if (needsRehash(user.password_hash!)) await authStore.updateUser(user.id, { password_hash: await hashPassword(password) });
     const mfaRequired = Boolean(user.totp_enabled_at);
-    await startSession(request, reply, user, mfaRequired);
+    await startSession(request, reply, user, { method: 'password', mfaPending: mfaRequired });
     if (!mfaRequired) await auditAs(request, user, 'auth.login', user.email, { method: 'password' });
     return { mfaRequired };
   });
@@ -265,7 +303,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     }
     mfaByUser.reset(user.id);
     await authStore.deleteSession(principal.sessionId!);
-    await startSession(request, reply, user, false);
+    await startSession(request, reply, user, { method: 'password' });
     await auditAs(request, user, 'auth.login', user.email, { method });
     return { ok: true, method, recoveryCodesRemaining: method === 'recovery_code' ? await authStore.countRecoveryCodes(user.id) : undefined };
   });
@@ -289,6 +327,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
 
   app.post('/api/v1/auth/invite/accept', async (request, reply) => {
     if (rejectCrossSite(request, reply) || limited(reply, publicFormByIp, request.ip)) return;
+    if (!passwordLogin) return reply.code(403).send({ error: PASSWORD_DISABLED, code: 'password_disabled' });
     const body = (request.body ?? {}) as { token?: string; name?: string; password?: string };
     const invite = await usableInvite(String(body.token ?? ''));
     if (!invite) { publicFormByIp.hit(request.ip); return reply.code(404).send({ error: 'This invite link is invalid or has expired' }); }
@@ -296,9 +335,63 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     if ('error' in input) return reply.code(400).send(input);
     const user = await authStore.acceptInvite(invite, { name: input.name, passwordHash: await hashPassword(input.password) });
     if (!user) return reply.code(409).send({ error: 'This invite has already been used or the account already exists' });
-    await startSession(request, reply, user, false);
+    await startSession(request, reply, user, { method: 'password' });
     await auditAs(request, user, 'user.joined', user.email, { role: user.role, inviteId: invite.id });
-    return reply.code(201).send(await sessionPayload({ kind: 'session', user, permissions: rolePermissions(user.role), label: user.email, mfaSetupRequired: await require2fa() }));
+    return reply.code(201).send(await sessionPayload({ kind: 'session', user, permissions: rolePermissions(user.role), sessionMethod: 'password', label: user.email, mfaSetupRequired: await require2fa() }));
+  });
+
+  // ---- Password reset by email ----
+
+  app.post('/api/v1/auth/password-reset', async (request, reply) => {
+    if (rejectCrossSite(request, reply)) return;
+    if (!passwordReset) return reply.code(404).send({ error: 'Password reset by email is not available. Ask an administrator to run: tracespider user reset-password' });
+    const email = normalizeEmail((request.body as { email?: string } | undefined)?.email);
+    if (!validEmail(email)) return reply.code(400).send({ error: 'A valid email is required' });
+    if (limited(reply, resetByIp, request.ip)) return;
+    resetByIp.hit(request.ip);
+    // Respond identically whether or not the account exists; send in the background so timing does not reveal it either.
+    if (!resetByEmail.blocked(email)) {
+      resetByEmail.hit(email);
+      void (async () => {
+        const user = await authStore.getUserByEmail(email);
+        if (!user || user.disabled_at || !user.password_hash) return;
+        const token = randomToken();
+        await authStore.createPasswordReset(user.id, { tokenHash: sha256(token), expiresAt: new Date(Date.now() + PASSWORD_RESET_MS).toISOString(), ip: request.ip });
+        await mailer!.send({
+          to: user.email,
+          subject: 'Reset your TraceSpider password',
+          text: [
+            `Hi ${user.name},`, '',
+            'Someone asked to reset the password for your TraceSpider account.',
+            `Open this link within 1 hour to choose a new password:`, '',
+            `${publicBase}/reset-password#token=${token}`, '',
+            `Request from IP ${request.ip}. If you did not ask for this, ignore this email; your password stays the same.`,
+            user.totp_enabled_at ? 'Two-factor authentication stays enabled after the reset.' : '',
+          ].join('\n'),
+        });
+        await auditAs(request, user, 'auth.password_reset_requested', user.email);
+      })().catch((error) => request.log.warn({ error }, 'Password reset email failed'));
+    }
+    return reply.code(202).send({ ok: true });
+  });
+
+  app.post('/api/v1/auth/password-reset/confirm', async (request, reply) => {
+    if (rejectCrossSite(request, reply) || limited(reply, publicFormByIp, request.ip)) return;
+    if (!passwordLogin) return reply.code(403).send({ error: PASSWORD_DISABLED, code: 'password_disabled' });
+    const body = (request.body ?? {}) as { token?: string; password?: string };
+    const tokenHash = sha256(String(body.token ?? ''));
+    const userId = body.token ? await authStore.getPasswordResetUser(tokenHash) : null;
+    const user = userId ? await authStore.getUser(userId) : null;
+    if (!user || user.disabled_at) { publicFormByIp.hit(request.ip); return reply.code(404).send({ error: 'This reset link is invalid or has expired' }); }
+    const problem = passwordProblem(body.password, user.email);
+    if (problem) return reply.code(400).send({ error: problem });
+    if (await authStore.consumePasswordReset(tokenHash) !== user.id) return reply.code(404).send({ error: 'This reset link is invalid or has expired' });
+    await authStore.updateUser(user.id, { password_hash: await hashPassword(body.password as string) });
+    await authStore.deleteUserSessions(user.id);
+    loginByAccount.reset(user.email);
+    await auditAs(request, user, 'auth.password_reset', user.email, { via: 'email' });
+    // No automatic sign-in: the user logs in again, so two-factor authentication still applies.
+    return { ok: true };
   });
 
   // ---- Own account ----
@@ -313,7 +406,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     if (problem) return reply.code(400).send({ error: problem });
     await authStore.updateUser(user.id, { password_hash: await hashPassword(body.newPassword!) });
     await authStore.deleteUserSessions(user.id);
-    await startSession(request, reply, user, false);
+    await startSession(request, reply, user, { method: request.principal!.sessionMethod ?? 'password' });
     await auth.audit(request, 'auth.password_changed', user.email);
     return { ok: true };
   });
@@ -353,7 +446,8 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     if (await require2fa()) return reply.code(403).send({ error: 'Two-factor authentication is required on this instance' });
     if (limited(reply, mfaByUser, user.id)) return;
     const body = (request.body ?? {}) as { password?: string; code?: string };
-    const passwordOk = Boolean(user.password_hash && await verifyPassword(String(body.password ?? ''), user.password_hash));
+    // SSO-only accounts have no password; for them the second factor alone confirms the change.
+    const passwordOk = user.password_hash ? await verifyPassword(String(body.password ?? ''), user.password_hash) : true;
     if (!passwordOk || !await verifySecondFactor(user, String(body.code ?? '').trim())) { mfaByUser.hit(user.id); return reply.code(401).send({ error: 'Password or verification code is incorrect' }); }
     await clearTwoFactor(user.id);
     await auth.audit(request, 'auth.2fa_disabled', user.email);
@@ -433,7 +527,8 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     if (body.disabled !== undefined) update.disabled_at = body.disabled ? new Date().toISOString() : null;
     if (Object.keys(update).length && !await authStore.updateUserKeepingOwner(target.id, update)) return reply.code(409).send({ error: 'The instance must keep at least one active owner' });
     if (update.disabled_at) await authStore.deleteUserSessions(target.id);
-    if (body.resetTwoFactor === true) { await clearTwoFactor(target.id); await authStore.deleteUserSessions(target.id); }
+    // A lost device may hold passkeys too, so a reset removes them along with TOTP.
+    if (body.resetTwoFactor === true) { await clearTwoFactor(target.id); await authStore.deleteUserPasskeys(target.id); await authStore.deleteUserSessions(target.id); }
     await auth.audit(request, 'user.updated', target.email, { role: body.role, disabled: body.disabled, resetTwoFactor: body.resetTwoFactor === true || undefined });
     return { user: publicUser((await authStore.getUser(target.id))!) };
   });
@@ -441,7 +536,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
   app.get('/api/v1/invites', { preHandler: manageMembers }, async () => ({ invites: (await authStore.listPendingInvites()).map(publicInvite) }));
 
   app.post('/api/v1/invites', { preHandler: manageMembers }, async (request, reply) => {
-    const body = (request.body ?? {}) as { email?: string; role?: unknown };
+    const body = (request.body ?? {}) as { email?: string; role?: unknown; sendEmail?: unknown };
     const email = normalizeEmail(body.email);
     if (!validEmail(email)) return reply.code(400).send({ error: 'A valid email is required' });
     const role = body.role ?? 'member';
@@ -452,8 +547,28 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     const invite = await authStore.createInvite({ email, role, tokenHash: sha256(token), createdBy: request.principal!.user!.id, expiresAt: new Date(Date.now() + INVITE_MS).toISOString() });
     await auth.audit(request, 'user.invited', email, { role, inviteId: invite.id });
     // The token lives in the URL fragment so it never reaches server logs or Referer headers.
-    const base = (publicUrl ?? `${request.protocol}://${request.host}`).replace(/\/$/, '');
-    return reply.code(201).send({ invite: publicInvite(invite), url: `${base}/invite#token=${token}` });
+    const base = publicBase ?? `${request.protocol}://${request.host}`;
+    const url = `${base}/invite#token=${token}`;
+    let emailed = false; let emailError: string | undefined;
+    if (emailLinks && body.sendEmail !== false) {
+      const inviter = request.principal!.user!;
+      try {
+        await mailer!.send({
+          to: email,
+          subject: `${headerName(inviter.name)} invited you to TraceSpider`,
+          text: [
+            `${inviter.name} (${inviter.email}) invited you to join TraceSpider as ${role}.`, '',
+            'Open this link within 7 days to create your account:', '', url, '',
+            'If you were not expecting this invitation, you can ignore this email.',
+          ].join('\n'),
+        });
+        emailed = true;
+      } catch (error) {
+        emailError = error instanceof Error ? error.message : String(error);
+        request.log.warn({ error }, 'Invite email failed');
+      }
+    }
+    return reply.code(201).send({ invite: publicInvite(invite), url, emailed, emailError });
   });
 
   app.delete('/api/v1/invites/:inviteId', { preHandler: manageMembers }, async (request, reply) => {
@@ -469,7 +584,18 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
   });
 
   const manageInstance = auth.require('instance:manage', { sessionOnly: true });
-  app.get('/api/v1/instance/settings', { preHandler: manageInstance }, async () => ({ require2fa: await require2fa() }));
+  app.get('/api/v1/instance/settings', { preHandler: manageInstance }, async () => ({ require2fa: await require2fa(), email: { configured: Boolean(mailer), links: emailLinks } }));
+  app.post('/api/v1/instance/email/test', { preHandler: manageInstance }, async (request, reply) => {
+    if (!mailer) return reply.code(404).send({ error: 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM.' });
+    const user = request.principal!.user!;
+    try {
+      await mailer.send({ to: user.email, subject: 'TraceSpider test email', text: `SMTP is working. This test was sent to ${user.email}.${publicBase ? '' : '\n\nSet TRACESPIDER_PUBLIC_URL so password reset and invite emails can include links.'}` });
+    } catch (error) {
+      return reply.code(502).send({ error: `Sending failed: ${error instanceof Error ? error.message : String(error)}` });
+    }
+    await auth.audit(request, 'instance.email_tested', user.email);
+    return { ok: true, to: user.email };
+  });
   app.patch('/api/v1/instance/settings', { preHandler: manageInstance }, async (request, reply) => {
     const body = (request.body ?? {}) as { require2fa?: unknown };
     if (typeof body.require2fa !== 'boolean') return reply.code(400).send({ error: 'require2fa must be a boolean' });
@@ -508,8 +634,14 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth {
     return invite;
   }
 
-  return auth;
+  const internals: AuthInternals = {
+    startSession, sessionPrincipal, userCount, auditAs, rejectCrossSite, limited, publicUser, selfGuard: auth.require(undefined, { sessionOnly: true }),
+    addSessionInfo(extend) { sessionExtensions.push(extend); },
+  };
+  return { ...auth, internals };
 }
+
+function headerName(name: string): string { return name.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 60); }
 
 /** Creates the owner from TRACESPIDER_ADMIN_EMAIL / TRACESPIDER_ADMIN_PASSWORD when the instance has no accounts. */
 export async function bootstrapAdmin(authStore: AuthStore, input: { email?: string; password?: string; name?: string }): Promise<UserRecord | null> {
@@ -545,7 +677,7 @@ export function validateAccount(input: { email?: unknown; name?: unknown; passwo
 }
 
 function publicUser(user: UserRecord) {
-  return { id: user.id, email: user.email, name: user.name, role: user.role, twoFactorEnabled: Boolean(user.totp_enabled_at), disabled: Boolean(user.disabled_at), createdAt: user.created_at };
+  return { id: user.id, email: user.email, name: user.name, role: user.role, twoFactorEnabled: Boolean(user.totp_enabled_at), hasPassword: Boolean(user.password_hash), disabled: Boolean(user.disabled_at), createdAt: user.created_at };
 }
 function publicInvite(invite: InviteRecord) {
   return { id: invite.id, email: invite.email, role: invite.role, createdAt: invite.created_at, expiresAt: invite.expires_at };

@@ -12,16 +12,53 @@ export interface DbAdapter {
 export interface IngestResult { eventId: string; issueId: string; isNew: boolean; isRegression: boolean }
 
 interface ProjectCacheEntry { value: Project | null; expires: number }
+export interface SecretCodec { encrypt(value: string): string; decrypt(value: string): string }
+type StoredWebhook = NonNullable<Project['settings']['alertWebhook']> & { secretEncrypted?: string };
 
 export class Store {
   private projectCache = new Map<string, ProjectCacheEntry>();
+  private codec?: SecretCodec;
   constructor(readonly db: DbAdapter) {}
+
+  /** Encrypts project secrets (alert webhook signing secrets) before they are written to the database. */
+  useSecretCodec(codec: SecretCodec) { this.codec = codec; this.projectCache.clear(); }
+
+  /** Re-writes plaintext webhook secrets left by older versions; returns how many projects changed. */
+  async encryptStoredSecrets(): Promise<number> {
+    if (!this.codec) return 0;
+    let changed = 0;
+    for (const row of await this.db.query<Record<string, unknown>>('SELECT id,settings_json FROM projects')) {
+      const settings = JSON.parse(text(row.settings_json)) as Project['settings'];
+      if (!settings.alertWebhook?.secret) continue;
+      await this.db.query('UPDATE projects SET settings_json=? WHERE id=?', [this.encodeSettings(settings), text(row.id)]);
+      changed++;
+    }
+    this.projectCache.clear();
+    return changed;
+  }
+
+  private encodeSettings(settings: Project['settings']): string {
+    const hook = settings.alertWebhook as StoredWebhook | undefined;
+    if (!this.codec || !hook?.secret) return JSON.stringify(settings);
+    const { secret, secretEncrypted: _previous, ...rest } = hook;
+    return JSON.stringify({ ...settings, alertWebhook: { ...rest, secretEncrypted: this.codec.encrypt(secret) } });
+  }
+
+  private projectFrom(row: Record<string, unknown>): Project {
+    const project = projectFrom(row);
+    const hook = project.settings.alertWebhook as StoredWebhook | undefined;
+    if (hook?.secretEncrypted && this.codec) {
+      // On a key mismatch the encrypted value stays in place, and alert delivery refuses to send unsigned webhooks.
+      try { const { secretEncrypted, ...rest } = hook; project.settings.alertWebhook = { ...rest, secret: this.codec.decrypt(secretEncrypted) }; } catch { /* keep secretEncrypted */ }
+    }
+    return project;
+  }
   async init() { await this.db.init(); await migrate(this.db); }
   close() { return this.db.close(); }
 
   async createProject(name: string, settings: Project['settings'] = {}): Promise<Project> {
     const project: Project = { id: uuidV7(), name, public_key: randomUUID().replaceAll('-', ''), created_at: new Date().toISOString(), settings };
-    await this.db.query('INSERT INTO projects (id,name,public_key,created_at,settings_json) VALUES (?,?,?,?,?)', [project.id, name, project.public_key, project.created_at, JSON.stringify(settings)]);
+    await this.db.query('INSERT INTO projects (id,name,public_key,created_at,settings_json) VALUES (?,?,?,?,?)', [project.id, name, project.public_key, project.created_at, this.encodeSettings(settings)]);
     this.projectCache.set(project.id, { value: project, expires: Date.now() + 5000 });
     return project;
   }
@@ -32,7 +69,7 @@ export class Store {
     const name = input.name ?? current.name;
     const settings = input.settings ? { ...current.settings, ...input.settings } : current.settings;
     const updated = { ...current, name, settings };
-    await this.db.query('UPDATE projects SET name=?,settings_json=? WHERE id=?', [name, JSON.stringify(settings), id]);
+    await this.db.query('UPDATE projects SET name=?,settings_json=? WHERE id=?', [name, this.encodeSettings(settings), id]);
     this.projectCache.set(id, { value: updated, expires: Date.now() + 5000 });
     return updated;
   }
@@ -41,7 +78,7 @@ export class Store {
     const cached = this.projectCache.get(id);
     if (cached && cached.expires > Date.now()) return cached.value;
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE id=?', [id]);
-    const value = rows[0] ? projectFrom(rows[0]) : null;
+    const value = rows[0] ? this.projectFrom(rows[0]) : null;
     this.projectCache.set(id, { value, expires: Date.now() + 5000 });
     if (this.projectCache.size > 1000) this.projectCache.delete(this.projectCache.keys().next().value!);
     return value;
@@ -49,12 +86,12 @@ export class Store {
 
   async getProjectByKey(publicKey: string): Promise<Project | null> {
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE public_key=?', [publicKey]);
-    return rows[0] ? projectFrom(rows[0]) : null;
+    return rows[0] ? this.projectFrom(rows[0]) : null;
   }
 
   async listProjects(): Promise<Project[]> {
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects ORDER BY created_at DESC');
-    return rows.map(projectFrom);
+    return rows.map((row) => this.projectFrom(row));
   }
 
   ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> { return this.ingestBatch(projectId, [event]).then((results) => results[0]); }

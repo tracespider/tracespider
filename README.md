@@ -13,7 +13,8 @@
 - **Agent 自动修复**：项目级仓库配置、环境变量白名单、不可信日志边界、独立 worktree、验证命令、任务幂等/超时恢复/每小时配额，默认草稿 PR。
 - **生态接入**：原生 SDK、Sentry Envelope、OTLP/JSON Logs，以及支持排障和修复操作的 MCP Server。
 - **轻量 Dashboard**：无前端框架/运行时 CDN，指标、Issue、调用栈、轨迹、AI 日志复制和 Agent 操作集中在同一服务。
-- **账号与权限**：邮箱密码登录、TOTP 两步验证与恢复码、邀请制成员、四级角色、带权限范围的 API Token、审计日志和服务器端 CLI 兜底。
+- **账号与权限**：邮箱密码、OIDC 单点登录和通行密钥（Passkey）登录，TOTP 两步验证与恢复码，邀请制成员、四级角色、带权限范围的 API Token、审计日志和服务器端 CLI 兜底。
+- **邮件**：可选 SMTP，用于邮件告警、自助找回密码和邀请邮件。
 
 ## 快速开始
 
@@ -148,7 +149,76 @@ Agent 命令是管理员授予的受信任本机命令，只在新建的 worktre
 
 ### 两步验证
 
-在 **账号安全** 页面扫码绑定任意 TOTP App（Google Authenticator、1Password、Bitwarden 等），之后登录需要 6 位动态码。绑定时生成 10 个一次性恢复码，只显示一次。所有者可以在 **成员 → 安全策略** 中要求所有人开启，未开启的成员登录后必须先完成绑定。TOTP 密钥用 `TRACESPIDER_SECRET_KEY` 派生的 AES-256-GCM 密钥加密存储。
+在 **账号安全** 页面扫码绑定任意 TOTP App（Google Authenticator、1Password、Bitwarden 等），之后用密码登录需要 6 位动态码。绑定时生成 10 个一次性恢复码，只显示一次。所有者可以在 **成员 → 安全策略** 中要求所有人开启，用密码登录且未开启的成员必须先完成绑定。TOTP 密钥用 `TRACESPIDER_SECRET_KEY` 派生的 AES-256-GCM 密钥加密存储。
+
+两步验证只作用于密码登录：单点登录由身份提供方负责多因素认证（请在身份提供方开启 MFA），通行密钥本身已包含设备持有和生物识别/设备密码两个因素。
+
+### 通行密钥（Passkey）
+
+在 **账号安全 → 通行密钥** 中添加后，登录页点击 **使用通行密钥登录**，用指纹、面容或设备密码登录，不需要密码和动态码。通行密钥绑定 `TRACESPIDER_PUBLIC_URL` 的域名，钓鱼网站无法使用。
+
+- 浏览器只允许在 HTTPS 或 `localhost` 下使用通行密钥。
+- 为防止被盗会话添加长期凭证，添加通行密钥要求 30 分钟内登录过。
+- 管理员在成员页 **重置两步验证**，或运行 `tracespider user reset-2fa`，会同时删除该用户的通行密钥。
+- 更换 `TRACESPIDER_PUBLIC_URL` 的域名后，已有通行密钥会失效，需要重新添加。
+
+### 单点登录（OIDC）
+
+支持任何标准 OpenID Connect 身份提供方，例如 Google Workspace、Microsoft Entra ID、Okta、Keycloak、Authentik。使用授权码流程加 PKCE，校验 state 和 nonce。
+
+1. 在身份提供方创建 Web 应用，回调地址填 `https://你的地址/api/v1/auth/oidc/callback`（启动日志会打印完整地址）。
+2. 配置并重启：
+
+```bash
+export TRACESPIDER_PUBLIC_URL=https://errors.example.com      # 必填
+export TRACESPIDER_OIDC_ISSUER=https://accounts.google.com
+export TRACESPIDER_OIDC_CLIENT_ID=...
+export TRACESPIDER_OIDC_CLIENT_SECRET=...                     # 公共客户端可不填，仅用 PKCE
+export TRACESPIDER_OIDC_DISPLAY_NAME='Google'                 # 登录按钮文字
+export TRACESPIDER_OIDC_ALLOWED_DOMAINS=example.com           # 允许自动注册的邮箱域名
+export TRACESPIDER_OIDC_DEFAULT_ROLE=member                   # 自动注册的默认角色，默认 viewer
+# 可选：按身份提供方的组同步角色（不能映射为 owner）
+export TRACESPIDER_OIDC_ROLE_CLAIM=groups
+export TRACESPIDER_OIDC_ROLE_MAP='tracespider-admins=admin,engineering=member'
+```
+
+登录时的账号匹配规则：
+
+- 同一个身份提供方账号（issuer + subject）登录过后，直接对应同一个 TraceSpider 账号。
+- 首次登录时，用身份提供方**已验证**的邮箱匹配已有账号或待接受的邀请。Microsoft Entra ID 等不返回 `email_verified` 的提供方，需要设置 `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL=true`，请确认邮箱字段不能被普通用户修改后再开启。
+- 没有账号也没有邀请时，只有设置了 `TRACESPIDER_OIDC_ALLOWED_DOMAINS` 且邮箱域名匹配（或显式设置 `TRACESPIDER_OIDC_AUTO_CREATE=true`）才会自动注册。
+- 配置了角色映射时，每次登录按组同步角色；所有者角色只在 TraceSpider 内管理，不受同步影响。身份提供方不返回该 claim 时不改动角色。
+- 实例完成初始化前，单点登录不可用，第一个所有者必须用初始化码创建。
+
+设置 `TRACESPIDER_AUTH_PASSWORD_ENABLED=false` 可以只允许单点登录和通行密钥。此时密码登录、找回密码和用密码接受邀请都会关闭；身份提供方故障时，把它改回 `true` 并重启即可恢复密码登录。
+
+### 邮件（SMTP）
+
+SMTP 是可选的。配置后可以使用邮件告警、自助找回密码和邀请邮件；不配置时这些功能自动隐藏，其余功能不受影响。
+
+```bash
+export TRACESPIDER_SMTP_HOST=smtp.example.com
+export TRACESPIDER_SMTP_PORT=587                 # 465 时自动使用隐式 TLS
+export TRACESPIDER_SMTP_USER=apikey
+export TRACESPIDER_SMTP_PASSWORD=...
+export TRACESPIDER_SMTP_FROM='TraceSpider <alerts@example.com>'
+export TRACESPIDER_PUBLIC_URL=https://errors.example.com   # 邮件里的链接需要它
+```
+
+- 默认要求 TLS（端口 587 必须支持 STARTTLS）。只在本机或内网中继不支持 TLS 时设置 `TRACESPIDER_SMTP_REQUIRE_TLS=false`。
+- 找回密码和邀请邮件的链接只用 `TRACESPIDER_PUBLIC_URL` 生成，不使用请求的 Host 头，防止攻击者把重置链接指向自己的域名。没有设置时这两项功能关闭。
+- 找回密码：链接 1 小时有效，只能用一次，新链接会让旧链接失效。无论邮箱是否存在，接口都返回相同结果。重置后会注销该用户的所有会话，不会自动登录，已开启的两步验证仍然生效。
+- 所有者可以在 **成员 → 安全策略 → 邮件** 中发送测试邮件。
+
+**邮件告警**：在 **接入与设置 → 邮件告警** 中填写收件人（最多 20 个）并选择触发条件（新 Issue、回归、突增）。也可以通过 API 设置：
+
+```bash
+curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
+  -H "Authorization: Bearer $TRACESPIDER_TOKEN" -H 'content-type: application/json' \
+  -d '{"settings":{"emailAlerts":{"recipients":["oncall@example.com"],"triggers":["new","regression"]}}}'
+```
+
+告警邮件是纯文本，包含错误标题、环境、Release、事件数和 Issue 链接。与 Webhook 共用冷却期 `alertCooldownMinutes`。
 
 ### 角色
 
@@ -184,11 +254,11 @@ CI、MCP 客户端和脚本使用 **API Token** 页面创建的 `tsp_` 开头的
 tracespider user list
 tracespider user create --email bob@example.com --name Bob --role admin
 tracespider user reset-password --email bob@example.com   # 生成并打印新密码；--password-stdin 从标准输入读取
-tracespider user reset-2fa --email bob@example.com
+tracespider user reset-2fa --email bob@example.com        # 同时删除通行密钥
 # Docker：docker exec -it <container> node apps/server/dist/index.js user reset-password --email bob@example.com
 ```
 
-当前版本还没有 SMTP 邮件、OIDC/SSO 单点登录和 Passkey。邀请链接需要手动发送，找回密码通过 CLI 完成。
+未配置 SMTP 时，邀请链接需要手动发送，找回密码通过 CLI 完成。SAML 单点登录尚不支持。
 
 ## 部署与扩展
 
@@ -234,6 +304,14 @@ npm start
 | `TRACESPIDER_SECRET_KEY_FILE` | 数据库目录下 `secret.key` | 未设置 `TRACESPIDER_SECRET_KEY` 时密钥文件的位置 |
 | `TRACESPIDER_TRUST_PROXY` | 关闭 | 信任代理转发的 IP/协议头：`true`、跳数或代理 IP/CIDR 列表 |
 | `TRACESPIDER_ADMIN_EMAIL` / `TRACESPIDER_ADMIN_PASSWORD` / `TRACESPIDER_ADMIN_NAME` | 无 | 没有账号时启动自动创建所有者 |
+| `TRACESPIDER_AUTH_PASSWORD_ENABLED` | `true` | 设为 `false` 时只允许单点登录和通行密钥（需配置 OIDC） |
+| `TRACESPIDER_SMTP_HOST` / `_PORT` / `_SECURE` / `_USER` / `_PASSWORD` / `_FROM` | 无 / `587` / 端口为 465 时 `true` | SMTP 发信；设置 HOST 时 FROM 必填 |
+| `TRACESPIDER_SMTP_REQUIRE_TLS` | `true` | 非隐式 TLS 连接是否必须升级 STARTTLS |
+| `TRACESPIDER_OIDC_ISSUER` / `_CLIENT_ID` / `_CLIENT_SECRET` | 无 | OIDC 单点登录；需要 `TRACESPIDER_PUBLIC_URL` |
+| `TRACESPIDER_OIDC_DISPLAY_NAME` / `_SCOPES` | `SSO` / `openid email profile` | 登录按钮文字、请求的 scope |
+| `TRACESPIDER_OIDC_ALLOWED_DOMAINS` / `_AUTO_CREATE` / `_DEFAULT_ROLE` | 无 / 设置了域名时 `true` / `viewer` | 自动注册规则 |
+| `TRACESPIDER_OIDC_ROLE_CLAIM` / `_ROLE_MAP` | 无 | 按组同步角色，如 `groups` 与 `admins=admin,devs=member` |
+| `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | 信任未标记 `email_verified` 的邮箱（Entra ID 等） |
 | `TRACESPIDER_RETENTION_DAYS` | `30` | 原始事件保留天数，Issue 与小时聚合保留 |
 | `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | SQLite 模式 Source Map gzip 目录 |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | 每实例每项目接收上限 |
@@ -250,7 +328,10 @@ Postgres 表会自动创建，后续结构变更通过 `schema_migrations` 表�
 - `GET/POST /api/v1/tokens`、`DELETE /api/v1/tokens/:id`：API Token（仅会话）。
 - `GET /api/v1/users`、`PATCH /api/v1/users/:id`、`GET/POST /api/v1/invites`、`DELETE /api/v1/invites/:id`、`GET /api/v1/audit-logs`：成员管理与审计（`member:manage`，仅会话）。
 - `POST /api/v1/auth/invite/lookup|accept`：查看和接受邀请。
-- `GET/PATCH /api/v1/instance/settings`：实例安全策略，如强制两步验证（所有者）。
+- `POST /api/v1/auth/password-reset`、`POST /api/v1/auth/password-reset/confirm`：通过邮件找回密码。
+- `GET /api/v1/auth/oidc/start`、`GET /api/v1/auth/oidc/callback`：OIDC 单点登录。
+- `POST /api/v1/auth/passkey/options|verify`：通行密钥登录；`GET/POST /api/v1/auth/passkeys`、`POST /api/v1/auth/passkeys/options`、`DELETE /api/v1/auth/passkeys/:id`：管理自己的通行密钥（仅会话）。
+- `GET/PATCH /api/v1/instance/settings`、`POST /api/v1/instance/email/test`：实例安全策略、邮件状态和测试邮件（所有者）。
 - `POST /api/v1/:projectId/events`：单事件或 `{events:[...]}`，Header `X-TraceSpider-Key`，支持 gzip。
 - `POST /api/v1/:projectId/envelope`、`POST /api/:projectId/envelope/`：Sentry Envelope，`X-Sentry-Auth`。
 - `POST /v1/logs`：OTLP/JSON Logs，`X-TraceSpider-Key`；不支持 Protobuf。
@@ -265,13 +346,13 @@ Postgres 表会自动创建，后续结构变更通过 `schema_migrations` 表�
 - `POST .../issues/:issueId/agent-runs`、`GET .../agent-runs`：Agent 作业。
 - `GET /api/health`：存活与数据库/Agent 状态。
 
-Webhook JSON 使用 `X-TraceSpider-Timestamp` 和 `X-TraceSpider-Signature: sha256=...`；签名内容是 `timestamp.body`，密钥为项目 `alertWebhook.secret`。
+Webhook JSON 使用 `X-TraceSpider-Timestamp` 和 `X-TraceSpider-Signature: sha256=...`；签名内容是 `timestamp.body`，密钥为项目 `alertWebhook.secret`。该密钥用 `TRACESPIDER_SECRET_KEY` 加密后存入数据库，API 不会返回它；旧版本留下的明文密钥会在启动时自动加密。如果密钥文件丢失或更换，TraceSpider 无法解密，会停止发送该项目的 Webhook（而不是发送未签名的告警），需要重新设置 `alertWebhook.secret`。
 
 ## 设计调研与取舍
 
 参考了官方文档中的成熟能力：[Sentry Issue 指纹聚合](https://docs.sentry.io/product/issues/issue-details/error-issues/)、[Sentry Breadcrumbs](https://docs.sentry.io/product/issues/issue-details/breadcrumbs/) 与 [Source Maps](https://docs.sentry.io/platforms/javascript/sourcemaps/)，[Rollbar Telemetry](https://docs.rollbar.com/docs/rollbarjs-telemetry)、[自定义分组](https://docs.rollbar.com/docs/custom-grouping)，以及 [Bugsnag 用户影响](https://docs.bugsnag.com/platforms/javascript/automatically-captured-data/) 和 [错误分组](https://docs.bugsnag.com/product/error-grouping/)。
 
-TraceSpider 专注“可操作错误”而非替代完整 APM/日志平台：原始事件 JSON + 小时聚合桶 + 少量索引字段，写入使用 25ms/200 条微批和热点 Issue 预聚合。会话回放、移动端 dSYM/ProGuard、OIDC/SAML 单点登录、OTLP Protobuf、条件 Snooze、Resolved in Next Release、Issue 手动合并/拆分不在当前版本内。Redis/Kafka、ClickHouse、S3/R2 与 Postgres 分区属于超大规模按需扩展，不是默认部署的隐含依赖，也不以未实测的吞吐量作为承诺。
+TraceSpider 专注“可操作错误”而非替代完整 APM/日志平台：原始事件 JSON + 小时聚合桶 + 少量索引字段，写入使用 25ms/200 条微批和热点 Issue 预聚合。会话回放、移动端 dSYM/ProGuard、SAML 单点登录、OTLP Protobuf、条件 Snooze、Resolved in Next Release、Issue 手动合并/拆分不在当前版本内。Redis/Kafka、ClickHouse、S3/R2 与 Postgres 分区属于超大规模按需扩展，不是默认部署的隐含依赖，也不以未实测的吞吐量作为承诺。
 
 ## 开发验证
 
@@ -282,4 +363,4 @@ npm run build
 npm test
 ```
 
-`npm test` 运行服务端测试（Node 内置 test runner），覆盖初始化、登录限速、CSRF、两步验证、邀请、角色和 API Token 权限。发布前应验证完整 ingest → Issue → AI 日志 → 回归链路，并在临时 Git 仓库验证 Agent 的隔离修改与无变更保护。Postgres 适配器使用相同 Store 实现；没有外部数据库的环境不应把 SQLite 验证当作 Postgres 集成验证。
+`npm test` 运行服务端测试（Node 内置 test runner），覆盖初始化、登录限速、CSRF、两步验证、邀请、角色、API Token 权限、邮件告警与找回密码、OIDC（内置模拟身份提供方）、通行密钥（软件认证器）和 Webhook 密钥加密。发布前应验证完整 ingest → Issue → AI 日志 → 回归链路，并在临时 Git 仓库验证 Agent 的隔离修改与无变更保护。Postgres 适配器使用相同 Store 实现；没有外部数据库的环境不应把 SQLite 验证当作 Postgres 集成验证。

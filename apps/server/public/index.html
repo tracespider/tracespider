@@ -41,12 +41,33 @@
         </div>
         <div id="auth-login" hidden>
           <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>登录 TraceSpider</h2>
+          <div class="alt-login" id="alt-login" hidden><a class="button-link" id="sso-login" href="/api/v1/auth/oidc/start" hidden></a><button type="button" class="secondary" id="passkey-login" hidden>使用通行密钥（Passkey）登录</button></div>
           <form id="login-form" class="stack-form">
             <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
             <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
             <button>登录</button>
           </form>
-          <p class="issue-meta">忘记密码时，请管理员在服务器上运行 <code>tracespider user reset-password --email 你的邮箱</code>。</p>
+          <p class="issue-meta" id="forgot-hint">忘记密码时，请管理员在服务器上运行 <code>tracespider user reset-password --email 你的邮箱</code>。</p>
+          <button type="button" class="back" id="forgot-link" hidden>忘记密码？</button>
+        </div>
+        <div id="auth-forgot" hidden>
+          <p class="eyebrow">PASSWORD RESET</p><h2>找回密码</h2>
+          <p>输入账号邮箱。如果该邮箱有账号，你会收到一封带重置链接的邮件，链接 1 小时内有效。</p>
+          <form id="forgot-form" class="stack-form">
+            <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+            <button>发送重置邮件</button>
+          </form>
+          <p id="forgot-done" class="issue-meta" hidden>如果该邮箱有账号，重置邮件已经发出。请检查收件箱和垃圾邮件文件夹。</p>
+          <button type="button" class="back" id="forgot-back">← 返回登录</button>
+        </div>
+        <div id="auth-reset" hidden>
+          <p class="eyebrow">PASSWORD RESET</p><h2>设置新密码</h2>
+          <p>设置后，所有设备上的登录都会失效，需要用新密码重新登录。已开启的两步验证保持不变。</p>
+          <form id="reset-form" class="stack-form">
+            <input type="email" name="username" autocomplete="username" hidden>
+            <label>新密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>重置密码</button>
+          </form>
         </div>
         <div id="auth-mfa" hidden>
           <p class="eyebrow">TWO-FACTOR</p><h2>两步验证</h2>
@@ -60,6 +81,7 @@
         <div id="auth-invite" hidden>
           <p class="eyebrow">INVITATION</p><h2>加入 TraceSpider</h2>
           <p id="invite-info"></p>
+          <div class="alt-login" id="invite-sso" hidden><a class="button-link" href="/api/v1/auth/oidc/start"></a><p class="issue-meta">请使用被邀请的邮箱登录身份提供方。</p></div>
           <form id="invite-form" class="stack-form">
             <label>名字<input name="name" autocomplete="name" required maxlength="100"></label>
             <label>设置密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
