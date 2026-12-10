@@ -120,108 +120,247 @@ export class Store {
   ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> { return this.ingestBatch(projectId, [event]).then((results) => results[0]); }
 
   /** `minuteCounts` records arrivals per issue and minute, which frequency alert rules need. */
+  /**
+   * Stores a batch of events in one transaction with a fixed number of multi-row statements, however many issues the
+   * batch touches. `minuteCounts` records arrivals per issue and minute, which frequency alert rules need.
+   */
   async ingestBatch(projectId: string, events: TraceSpiderEvent[], options: { minuteCounts?: boolean } = {}): Promise<IngestResult[]> {
     if (!events.length) return [];
     const receivedAt = new Date().toISOString();
+    // Postgres: lock issue rows when reading them, so the reopen decision sees the status that the update changes.
+    const forUpdate = this.db.kind === 'postgres' ? ' FOR UPDATE' : '';
     return this.db.transaction(async () => {
       const results: IngestResult[] = new Array(events.length);
-      const ids = events.map((event) => event.event_id);
-      const duplicates = await this.db.query<{ id: string; issue_id: string }>(`SELECT id,issue_id FROM events WHERE project_id=? AND id IN (${ids.map(() => '?').join(',')})`, [projectId, ...ids]);
-      const duplicateMap = new Map(duplicates.map((row) => [row.id, row.issue_id]));
-      const groups = new Map<string, Array<{ event: TraceSpiderEvent; index: number }>>();
+      const duplicates = new Map<string, string>();
+      for (const chunk of chunks([...new Set(events.map((event) => event.event_id))], 500)) {
+        const rows = await this.db.query<{ id: string; issue_id: string }>(`SELECT id,issue_id FROM events WHERE project_id=? AND id IN (${marks(chunk.length)})`, [projectId, ...chunk]);
+        for (const row of rows) duplicates.set(row.id, row.issue_id);
+      }
+      const groupMap = new Map<string, IngestGroup>();
+      // An event ID sent twice in one batch (a beacon and a retry, for example) is stored once.
+      const firstIndex = new Map<string, number>();
+      const repeats: Array<{ index: number; first: number }> = [];
       events.forEach((event, index) => {
-        const duplicateIssue = duplicateMap.get(event.event_id);
-        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false, receivedAt, stored: true }; return; }
+        const storedIssue = duplicates.get(event.event_id);
+        if (storedIssue) { results[index] = { eventId: event.event_id, issueId: storedIssue, isNew: false, isRegression: false, receivedAt, stored: true }; return; }
+        const first = firstIndex.get(event.event_id);
+        if (first !== undefined) { repeats.push({ index, first }); return; }
+        firstIndex.set(event.event_id, index);
         const fingerprint = fingerprintEvent(event);
-        const group = groups.get(fingerprint) ?? [];
-        group.push({ event, index });
-        groups.set(fingerprint, group);
+        let group = groupMap.get(fingerprint);
+        if (!group) {
+          group = { fingerprint, items: [], latest: event, earliest: event, previous: null, issueId: '', isNew: false, newUsers: 0, reopenAt: -1, keep: [] };
+          groupMap.set(fingerprint, group);
+        }
+        group.items.push({ event, index });
+        if (event.timestamp >= group.latest.timestamp) group.latest = event;
+        if (event.timestamp <= group.earliest.timestamp) group.earliest = event;
       });
+      // A fixed order keeps concurrent Postgres transactions from locking the same rows in opposite orders.
+      const groups = [...groupMap.values()].sort((a, b) => compare(a.fingerprint, b.fingerprint));
 
-      const tagCounts = new Map<string, TagCount>();
-      // A fixed order keeps concurrent Postgres transactions from locking the same issues in opposite orders.
-      for (const [fingerprint, group] of [...groups].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-        // Postgres: lock the issue row now, so the reopen decision below sees the status that the update will change.
-        const lock = this.db.kind === 'postgres' ? ' FOR UPDATE' : '';
-        let existing = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint=?${lock}`, [projectId, fingerprint]);
-        if (!existing[0]) {
-          // Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint.
-          const legacy = legacyFingerprintEvent(group[0].event);
-          if (legacy !== fingerprint) existing = await this.db.query<Record<string, unknown>>('UPDATE issues SET fingerprint=? WHERE project_id=? AND fingerprint=? RETURNING *', [fingerprint, projectId, legacy]);
+      const existing = new Map<string, Issue>();
+      for (const chunk of chunks(groups, 500)) {
+        const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint IN (${marks(chunk.length)}) ORDER BY fingerprint${forUpdate}`, [projectId, ...chunk.map((group) => group.fingerprint)]);
+        for (const row of rows) existing.set(text(row.fingerprint), issueFrom(row));
+      }
+      await this.adoptLegacyIssues(projectId, groups, existing, forUpdate);
+      for (const group of groups) {
+        const previous = existing.get(group.fingerprint);
+        if (previous) { group.previous = previous; group.issueId = previous.id; }
+      }
+      await this.createIssues(projectId, groups.filter((group) => !group.previous), forUpdate);
+
+      const releases = new Map<string, string>();
+      for (const group of groups) {
+        for (const { event } of group.items) {
+          if (!event.release) continue;
+          const seen = releases.get(event.release);
+          if (!seen || event.timestamp < seen) releases.set(event.release, event.timestamp);
         }
-        let previous = existing[0] ? issueFrom(existing[0]) : null;
-        let issueId = previous?.id ?? uuidV7();
-        let isNew = !previous;
-        const latest = group.reduce((a, b) => a.event.timestamp > b.event.timestamp ? a : b).event;
-        const earliest = group.reduce((a, b) => a.event.timestamp < b.event.timestamp ? a : b).event;
-        if (!previous) {
-          const inserted = await this.db.query<{ id: string }>(`INSERT INTO issues (id,project_id,fingerprint,title,culprit,level,status,first_seen,last_seen,event_count,affected_users,last_event_id,first_release,last_release,environment) VALUES (?,?,?,?,?,?, 'unresolved',?,?,0,0,?,?,?,?) ON CONFLICT(project_id,fingerprint) DO NOTHING RETURNING id`, [
-            issueId, projectId, fingerprint, issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, latest.timestamp,
-            latest.event_id, latest.release ?? null, latest.release ?? null, latest.environment,
-          ]);
-          if (!inserted[0]) {
-            const concurrent = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint=?${lock}`, [projectId, fingerprint]);
-            previous = issueFrom(concurrent[0]);
-            issueId = previous.id;
-            isNew = false;
-          }
-        }
-        for (const release of new Set(group.map(({ event }) => event.release).filter(Boolean))) {
-          await this.db.query('INSERT INTO releases (project_id,name,first_seen) VALUES (?,?,?) ON CONFLICT(project_id,name) DO NOTHING', [projectId, release, earliest.timestamp]);
-        }
-        const userHashes = new Set<string>();
-        for (const { event } of group) {
+      }
+      for (const chunk of chunks([...releases].sort(([a], [b]) => compare(a, b)), 300)) {
+        await this.db.query(`INSERT INTO releases (project_id,name,first_seen) VALUES ${rowMarks(chunk.length, 3)} ON CONFLICT(project_id,name) DO NOTHING`, chunk.flatMap(([name, seen]) => [projectId, name, seen]));
+      }
+
+      const byIssue = new Map(groups.map((group) => [group.issueId, group]));
+      const users: Array<[string, string]> = [];
+      for (const group of groups) {
+        const hashes = new Set<string>();
+        for (const { event } of group.items) {
           const userKey = event.user?.id ?? event.user?.email ?? event.session_id;
-          if (userKey) userHashes.add(createHash('sha256').update(String(userKey)).digest('hex'));
+          if (userKey) hashes.add(createHash('sha256').update(String(userKey)).digest('hex'));
         }
-        let newUsers = 0;
-        for (const userHash of userHashes) {
-          const inserted = await this.db.query<{ issue_id: string }>('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id', [issueId, userHash]);
-          if (inserted.length) newUsers++;
-        }
-        const groupEvents = group.map(({ event }) => event);
-        const reopenAt = previous ? await this.reopeningEvent(projectId, previous, groupEvents, newUsers, receivedAt) : -1;
-        const keep = await this.sampleEvents(projectId, issueId, groupEvents, isNew ? 0 : reopenAt);
-        const latestStored = group.filter((_, position) => keep[position]).reduce<TraceSpiderEvent | undefined>((a, { event }) => !a || event.timestamp > a.timestamp ? event : a, undefined);
-        const reopen = reopenAt >= 0 ? `,status='unresolved',${CLEARED_STATE}` : '';
-        // Late batches (offline clients, retries) are counted, but don't replace the title, release, or latest event with
-        // older ones. The issue row is locked (Postgres) or the database is (SQLite), so `previous` is current.
-        const isLatest = !previous || latest.timestamp >= previous.last_seen;
-        const latestFields = isLatest ? 'title=?,culprit=?,level=?,environment=?,last_release=COALESCE(?,last_release),' : '';
-        const latestParams = isLatest ? [issueTitle(latest), culprit(latest), latest.level, latest.environment, latest.release ?? null] : [];
-        const lastEventId = latestStored && (isNew || !previous || latestStored.timestamp >= previous.last_seen) ? latestStored.event_id : null;
-        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET ${latestFields}last_event_id=COALESCE(?,last_event_id),first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?${reopen} WHERE id=? RETURNING *`, [
-          ...latestParams, lastEventId, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp, group.length, newUsers, issueId,
-        ]);
-        const issue = issueFrom(updatedRows[0]);
-        let countBefore = issue.event_count - group.length;
-        const hourly = new Map<string, number>();
-        for (const [position, { event, index }] of group.entries()) {
-          if (keep[position]) {
-            await this.db.query('INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)', [
-              event.event_id, projectId, issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event),
-            ]);
+        for (const hash of hashes) users.push([group.issueId, hash]);
+      }
+      users.sort(([a, x], [b, y]) => compare(a, b) || compare(x, y));
+      for (const chunk of chunks(users, 500)) {
+        const inserted = await this.db.query<{ issue_id: string }>(`INSERT INTO issue_users (issue_id,user_hash) VALUES ${rowMarks(chunk.length, 2)} ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id`, chunk.flat());
+        for (const row of inserted) byIssue.get(row.issue_id)!.newUsers++;
+      }
+
+      const firstSeen = await this.releaseFirstSeen(projectId, groups);
+      const hourlyBefore = await this.hourlyCounts(projectId, groups.filter((group) => !group.isNew));
+      const limit = this.eventsPerIssueHour;
+      for (const group of groups) {
+        const groupEvents = group.items.map(({ event }) => event);
+        group.reopenAt = group.previous ? reopenPosition(group.previous, groupEvents, group.newUsers, receivedAt, firstSeen) : -1;
+        group.keep = samplePositions(group.issueId, groupEvents, limit, hourlyBefore, group.isNew ? 0 : group.reopenAt);
+      }
+
+      const updated = new Map<string, Issue>();
+      const returning = this.db.kind === 'postgres' ? 'issues.*' : '*';
+      for (const chunk of chunks(groups, 150)) {
+        const params = chunk.flatMap((group) => {
+          const { previous, latest } = group;
+          const latestStored = group.items.filter((_, position) => group.keep[position])
+            .reduce<TraceSpiderEvent | undefined>((a, { event }) => !a || event.timestamp > a.timestamp ? event : a, undefined);
+          // Late batches (offline clients, retries) are counted, but don't replace the title, release, or latest event with
+          // older ones. The issue row is locked (Postgres) or the database is (SQLite), so `previous` is current.
+          const isLatest = !previous || latest.timestamp >= previous.last_seen;
+          const lastEventId = latestStored && (group.isNew || !previous || latestStored.timestamp >= previous.last_seen) ? latestStored.event_id : null;
+          return [
+            group.issueId, isLatest ? 1 : 0, issueTitle(latest), culprit(latest), latest.level, latest.environment, latest.release ?? null, lastEventId,
+            group.earliest.timestamp, latest.timestamp, group.items.length, group.newUsers, group.reopenAt >= 0 ? 1 : 0,
+          ];
+        });
+        const rows = await this.db.query<Record<string, unknown>>(`WITH batch(b_id,b_latest,b_title,b_culprit,b_level,b_environment,b_release,b_event,b_first,b_last,b_count,b_users,b_reopen) AS (
+            VALUES ${chunk.map(() => '(?,CAST(? AS INTEGER),?,?,?,?,?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER))').join(',')})
+          UPDATE issues SET title=CASE WHEN b_latest=1 THEN b_title ELSE title END,culprit=CASE WHEN b_latest=1 THEN b_culprit ELSE culprit END,
+            level=CASE WHEN b_latest=1 THEN b_level ELSE level END,environment=CASE WHEN b_latest=1 THEN b_environment ELSE environment END,
+            last_release=CASE WHEN b_latest=1 THEN COALESCE(b_release,last_release) ELSE last_release END,last_event_id=COALESCE(b_event,last_event_id),
+            first_seen=CASE WHEN b_first<first_seen THEN b_first ELSE first_seen END,last_seen=CASE WHEN b_last>last_seen THEN b_last ELSE last_seen END,
+            event_count=event_count+b_count,affected_users=affected_users+b_users,status=CASE WHEN b_reopen=1 THEN 'unresolved' ELSE status END,
+            ${CLEARED_FIELDS.map((field) => `${field}=CASE WHEN b_reopen=1 THEN NULL ELSE ${field} END`).join(',')}
+          FROM batch WHERE issues.id=b_id RETURNING ${returning}`, params);
+        for (const row of rows) updated.set(text(row.id), issueFrom(row));
+      }
+
+      const stored: unknown[][] = [];
+      const sessions = new Map<string, TraceSpiderEvent>();
+      const hourly = new Map<string, { issueId: string; bucket: string; count: number }>();
+      const tagCounts = new Map<string, TagCount>();
+      for (const group of groups) {
+        const issue = updated.get(group.issueId)!;
+        let countBefore = issue.event_count - group.items.length;
+        for (const [position, { event, index }] of group.items.entries()) {
+          if (group.keep[position]) {
+            stored.push([event.event_id, projectId, group.issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event)]);
           }
-          if (event.level === 'fatal' && event.session_id && event.release) {
-            await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES (?,?,?,?,?, 'crashed') ON CONFLICT(project_id,session_id) DO UPDATE SET status='crashed'`, [projectId, event.session_id, event.release, event.environment, event.timestamp]);
-          }
+          if (event.level === 'fatal' && event.session_id && event.release && !sessions.has(event.session_id)) sessions.set(event.session_id, event);
           const bucket = event.timestamp.slice(0, 13);
-          hourly.set(bucket, (hourly.get(bucket) ?? 0) + 1);
-          results[index] = { eventId: event.event_id, issueId, isNew: isNew && position === 0, isRegression: position === reopenAt, issue, countBefore, receivedAt, stored: keep[position] };
+          const key = `${group.issueId}\u0000${bucket}`;
+          const entry = hourly.get(key);
+          if (entry) entry.count++;
+          else hourly.set(key, { issueId: group.issueId, bucket, count: 1 });
+          results[index] = { eventId: event.event_id, issueId: group.issueId, isNew: group.isNew && position === 0, isRegression: position === group.reopenAt, issue, countBefore, receivedAt, stored: group.keep[position] };
           countBefore = issue.event_count;
         }
-        for (const [bucket, count] of hourly) {
-          await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES (?,?,?,?) ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`, [projectId, issueId, bucket, count]);
-        }
-        collectTags(tagCounts, issueId, group.map(({ event }) => event));
-        if (options.minuteCounts) {
-          await this.db.query('INSERT INTO issue_minute_stats (issue_id,minute_bucket,event_count) VALUES (?,?,?) ON CONFLICT(issue_id,minute_bucket) DO UPDATE SET event_count=issue_minute_stats.event_count+excluded.event_count', [issueId, receivedAt.slice(0, 16), group.length]);
+        collectTags(tagCounts, group.issueId, group.items.map(({ event }) => event));
+      }
+      for (const chunk of chunks(stored, 100)) {
+        await this.db.query(`INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES ${rowMarks(chunk.length, 10)}`, chunk.flat());
+      }
+      for (const chunk of chunks([...sessions.values()].sort((a, b) => compare(a.session_id!, b.session_id!)), 300)) {
+        await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES ${chunk.map(() => "(?,?,?,?,?,'crashed')").join(',')} ON CONFLICT(project_id,session_id) DO UPDATE SET status='crashed'`,
+          chunk.flatMap((event) => [projectId, event.session_id, event.release, event.environment, event.timestamp]));
+      }
+      for (const chunk of chunks([...hourly].sort(([a], [b]) => compare(a, b)).map(([, row]) => row), 300)) {
+        await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES ${rowMarks(chunk.length, 4)} ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`,
+          chunk.flatMap((row) => [projectId, row.issueId, row.bucket, row.count]));
+      }
+      if (options.minuteCounts) {
+        const minute = receivedAt.slice(0, 16);
+        for (const chunk of chunks([...groups].sort((a, b) => compare(a.issueId, b.issueId)), 300)) {
+          await this.db.query(`INSERT INTO issue_minute_stats (issue_id,minute_bucket,event_count) VALUES ${rowMarks(chunk.length, 3)} ON CONFLICT(issue_id,minute_bucket) DO UPDATE SET event_count=issue_minute_stats.event_count+excluded.event_count`,
+            chunk.flatMap((group) => [group.issueId, minute, group.items.length]));
         }
       }
       await this.writeTags(projectId, tagCounts);
+      for (const { index, first } of repeats) {
+        results[index] = { eventId: events[index].event_id, issueId: results[first].issueId, isNew: false, isRegression: false, receivedAt, stored: true };
+      }
       return results;
     });
   }
+
+  /** Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint. */
+  private async adoptLegacyIssues(projectId: string, groups: IngestGroup[], existing: Map<string, Issue>, forUpdate: string): Promise<void> {
+    const legacyOf = new Map<IngestGroup, string>();
+    for (const group of groups) {
+      if (existing.has(group.fingerprint)) continue;
+      const legacy = legacyFingerprintEvent(group.items[0].event);
+      if (legacy !== group.fingerprint && !existing.has(legacy)) legacyOf.set(group, legacy);
+    }
+    if (!legacyOf.size) return;
+    const rows = new Map<string, Record<string, unknown>>();
+    for (const chunk of chunks([...new Set(legacyOf.values())].sort(compare), 500)) {
+      for (const row of await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint IN (${marks(chunk.length)}) ORDER BY fingerprint${forUpdate}`, [projectId, ...chunk])) {
+        rows.set(text(row.fingerprint), row);
+      }
+    }
+    // Groups are in fingerprint order; when two new fingerprints share a legacy one, the first takes the issue.
+    for (const [group, legacy] of legacyOf) {
+      const row = rows.get(legacy);
+      if (!row) continue;
+      rows.delete(legacy);
+      const moved = await this.db.query<Record<string, unknown>>('UPDATE issues SET fingerprint=? WHERE id=? RETURNING *', [group.fingerprint, row.id]);
+      existing.set(group.fingerprint, issueFrom(moved[0]));
+    }
+  }
+
+  /** Inserts the issues of new fingerprints. An issue another instance created first is locked and used instead. */
+  private async createIssues(projectId: string, groups: IngestGroup[], forUpdate: string): Promise<void> {
+    for (const chunk of chunks(groups, 100)) {
+      for (const group of chunk) group.issueId = uuidV7();
+      const inserted = await this.db.query<{ id: string }>(`INSERT INTO issues (id,project_id,fingerprint,title,culprit,level,status,first_seen,last_seen,event_count,affected_users,last_event_id,first_release,last_release,environment) VALUES ${chunk.map(() => "(?,?,?,?,?,?,'unresolved',?,?,0,0,?,?,?,?)").join(',')} ON CONFLICT(project_id,fingerprint) DO NOTHING RETURNING id`,
+        chunk.flatMap(({ issueId, fingerprint, latest, earliest }) => [
+          issueId, projectId, fingerprint, issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, latest.timestamp,
+          latest.event_id, latest.release ?? null, latest.release ?? null, latest.environment,
+        ]));
+      const created = new Set(inserted.map((row) => row.id));
+      const lost = chunk.filter((group) => !created.has(group.issueId));
+      for (const group of chunk) group.isNew = created.has(group.issueId);
+      if (!lost.length) continue;
+      const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint IN (${marks(lost.length)}) ORDER BY fingerprint${forUpdate}`, [projectId, ...lost.map((group) => group.fingerprint)]);
+      for (const row of rows) {
+        const group = lost.find((item) => item.fingerprint === row.fingerprint)!;
+        group.previous = issueFrom(row);
+        group.issueId = group.previous.id;
+      }
+    }
+  }
+
+  /** First-seen times of the releases that decide whether resolved-in-release issues reopen. */
+  private async releaseFirstSeen(projectId: string, groups: IngestGroup[]): Promise<Map<string, string>> {
+    const names = new Set<string>();
+    for (const group of groups) {
+      const resolvedIn = group.previous?.status === 'resolved' ? group.previous.resolved_in : undefined;
+      if (!resolvedIn) continue;
+      names.add(resolvedIn.release);
+      for (const { event } of group.items) if (event.release) names.add(event.release);
+    }
+    const firstSeen = new Map<string, string>();
+    for (const chunk of chunks([...names], 500)) {
+      const rows = await this.db.query<{ name: string; first_seen: string }>(`SELECT name,first_seen FROM releases WHERE project_id=? AND name IN (${marks(chunk.length)})`, [projectId, ...chunk]);
+      for (const row of rows) firstSeen.set(row.name, row.first_seen);
+    }
+    return firstSeen;
+  }
+
+  /** Events already counted per issue and hour, keyed by issue ID and hour bucket, for sampling. */
+  private async hourlyCounts(projectId: string, groups: IngestGroup[]): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (!(this.eventsPerIssueHour > 0) || !groups.length) return counts;
+    const buckets = [...new Set(groups.flatMap((group) => group.items.map(({ event }) => event.timestamp.slice(0, 13))))];
+    for (const chunk of chunks(groups, 300)) {
+      const rows = await this.db.query<{ issue_id: string; hour_bucket: string; event_count: number }>(`SELECT issue_id,hour_bucket,event_count FROM issue_hourly_stats WHERE project_id=? AND issue_id IN (${marks(chunk.length)}) AND hour_bucket IN (${marks(buckets.length)})`,
+        [projectId, ...chunk.map((group) => group.issueId), ...buckets]);
+      for (const row of rows) counts.set(`${row.issue_id}\u0000${row.hour_bucket}`, Number(row.event_count));
+    }
+    return counts;
+  }
+
 
   async getIssue(projectId: string, id: string): Promise<Issue | null> {
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND id=?', [projectId, id]);
@@ -257,30 +396,7 @@ export class Store {
    * by when each release was first seen; events without a release always reopen. Ignored issues reopen when an
    * ignore condition is reached.
    */
-  private async reopeningEvent(projectId: string, issue: Issue, events: TraceSpiderEvent[], newUsers: number, now: string): Promise<number> {
-    if (issue.status === 'ignored') {
-      const until = issue.ignore_until;
-      if (!until) return -1;
-      const positions: number[] = [];
-      if (until.time && now >= until.time) positions.push(0);
-      if (until.affected_users !== undefined && issue.affected_users + newUsers >= until.affected_users) positions.push(0);
-      if (until.event_count !== undefined && issue.event_count + events.length >= until.event_count) positions.push(Math.max(0, until.event_count - issue.event_count - 1));
-      return positions.length ? Math.min(...positions) : -1;
-    }
-    if (issue.status !== 'resolved') return -1;
-    if (!issue.resolved_in) return 0;
-    const { mode, release } = issue.resolved_in;
-    const names = [...new Set([release, ...events.map((event) => event.release).filter((name): name is string => Boolean(name))])];
-    const rows = await this.db.query<{ name: string; first_seen: string }>(`SELECT name,first_seen FROM releases WHERE project_id=? AND name IN (${names.map(() => '?').join(',')})`, [projectId, ...names]);
-    const firstSeen = new Map(rows.map((row) => [row.name, row.first_seen]));
-    const base = firstSeen.get(release);
-    return events.findIndex((event) => {
-      if (!event.release) return true;
-      const seen = firstSeen.get(event.release);
-      if (mode === 'release') return event.release === release || (base !== undefined && seen !== undefined && seen >= base);
-      return event.release !== release && (base === undefined || (seen !== undefined && seen >= base));
-    });
-  }
+
 
   /** Lists issues matching the filters; `filters.query` uses the search syntax of parseIssueQuery. Throws SearchError for invalid searches. */
   async listIssues(projectId: string, filters: IssueFilters = {}, viewer: { userId?: string } = {}): Promise<Issue[]> {
@@ -498,21 +614,7 @@ export class Store {
     return Number(rows[0]?.n ?? 0);
   }
 
-  /** Decides which events of one issue batch are stored in full. The event at `forced` (one that creates or reopens the issue) always is. */
-  private async sampleEvents(projectId: string, issueId: string, events: TraceSpiderEvent[], forced: number): Promise<boolean[]> {
-    const limit = this.eventsPerIssueHour;
-    if (!(limit > 0)) return events.map(() => true);
-    const buckets = [...new Set(events.map((event) => event.timestamp.slice(0, 13)))];
-    const seen = new Map<string, number>();
-    const rows = await this.db.query<{ hour_bucket: string; event_count: number }>(`SELECT hour_bucket,event_count FROM issue_hourly_stats WHERE project_id=? AND issue_id=? AND hour_bucket IN (${buckets.map(() => '?').join(',')})`, [projectId, issueId, ...buckets]);
-    for (const row of rows) seen.set(row.hour_bucket, Number(row.event_count));
-    return events.map((event, position) => {
-      const bucket = event.timestamp.slice(0, 13);
-      const k = (seen.get(bucket) ?? 0) + 1;
-      seen.set(bucket, k);
-      return position === forced || k <= limit || Math.random() < limit / k;
-    });
-  }
+
 
   /**
    * Deletes raw events and sessions older than `eventsBefore`, and hourly counts older than `statsBefore`. User
@@ -560,7 +662,77 @@ export interface IssueChange {
   assigneeId?: string | null;
 }
 /** Resets release resolutions and ignore conditions when an issue reopens. */
-const CLEARED_STATE = 'resolved_mode=NULL,resolved_release=NULL,ignore_until=NULL,ignore_event_count=NULL,ignore_affected_users=NULL';
+const CLEARED_FIELDS = ['resolved_mode', 'resolved_release', 'ignore_until', 'ignore_event_count', 'ignore_affected_users'];
+const CLEARED_STATE = CLEARED_FIELDS.map((field) => `${field}=NULL`).join(',');
+
+/** The events of one batch that share a fingerprint, and what ingest learns about their issue. */
+interface IngestGroup {
+  fingerprint: string;
+  items: Array<{ event: TraceSpiderEvent; index: number }>;
+  latest: TraceSpiderEvent;
+  earliest: TraceSpiderEvent;
+  previous: Issue | null;
+  issueId: string;
+  isNew: boolean;
+  newUsers: number;
+  /** The position of the event that reopens the issue, or -1. */
+  reopenAt: number;
+  /** Which events are stored in full. */
+  keep: boolean[];
+}
+
+/**
+ * The position of the first event that reopens a resolved or ignored issue, or -1. `firstSeen` holds the first-seen
+ * times of the resolved-in release and of the events' releases.
+ */
+function reopenPosition(issue: Issue, events: TraceSpiderEvent[], newUsers: number, now: string, firstSeen: Map<string, string>): number {
+  if (issue.status === 'ignored') {
+    const until = issue.ignore_until;
+    if (!until) return -1;
+    const positions: number[] = [];
+    if (until.time && now >= until.time) positions.push(0);
+    if (until.affected_users !== undefined && issue.affected_users + newUsers >= until.affected_users) positions.push(0);
+    if (until.event_count !== undefined && issue.event_count + events.length >= until.event_count) positions.push(Math.max(0, until.event_count - issue.event_count - 1));
+    return positions.length ? Math.min(...positions) : -1;
+  }
+  if (issue.status !== 'resolved') return -1;
+  if (!issue.resolved_in) return 0;
+  const { mode, release } = issue.resolved_in;
+  const base = firstSeen.get(release);
+  return events.findIndex((event) => {
+    if (!event.release) return true;
+    const seen = firstSeen.get(event.release);
+    if (mode === 'release') return event.release === release || (base !== undefined && seen !== undefined && seen >= base);
+    return event.release !== release && (base === undefined || (seen !== undefined && seen >= base));
+  });
+}
+
+/**
+ * Decides which events of one issue are stored in full (see Store.eventsPerIssueHour). `counted` holds the events
+ * already counted per issue and hour. The event at `forced` (one that creates or reopens the issue) always is.
+ */
+function samplePositions(issueId: string, events: TraceSpiderEvent[], limit: number, counted: Map<string, number>, forced: number): boolean[] {
+  if (!(limit > 0)) return events.map(() => true);
+  const seen = new Map<string, number>();
+  return events.map((event, position) => {
+    const bucket = event.timestamp.slice(0, 13);
+    const k = (seen.get(bucket) ?? counted.get(`${issueId}\u0000${bucket}`) ?? 0) + 1;
+    seen.set(bucket, k);
+    return position === forced || k <= limit || Math.random() < limit / k;
+  });
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let start = 0; start < items.length; start += size) result.push(items.slice(start, start + size));
+  return result;
+}
+function marks(count: number): string { return Array.from({ length: count }, () => '?').join(','); }
+function rowMarks(rows: number, columns: number): string {
+  const row = `(${marks(columns)})`;
+  return Array.from({ length: rows }, () => row).join(',');
+}
+function compare(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
 
 interface TagCount { issueId: string; key: string; value: string; count: number; first: string; last: string; sortKey: string }
 

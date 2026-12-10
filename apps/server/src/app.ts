@@ -53,6 +53,8 @@ export interface AppOptions {
   artifactStore?: ArtifactStore;
   ingestFlushMs?: number;
   ingestBatchSize?: number;
+  /** Ingest batches written in parallel; defaults to TRACESPIDER_INGEST_CONCURRENCY, or 4 with Postgres and 1 with SQLite. */
+  ingestConcurrency?: number;
   /** Events per issue and hour stored in full before sampling; 0 stores every event. Defaults to TRACESPIDER_EVENTS_PER_ISSUE_HOUR (100). */
   eventsPerIssueHour?: number;
 }
@@ -105,7 +107,10 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     : new DatabaseArtifactStore(store));
   const symbolicator = new SourceMapSymbolicator(artifacts, store);
   const hasFrequencyRules = async (projectId: string) => (await store.listAlertRules(projectId)).some((rule) => rule.enabled && rule.config.frequency);
-  const ingestQueue = new IngestQueue(async (projectId, events) => store.ingestBatch(projectId, events, { minuteCounts: await hasFrequencyRules(projectId) }), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
+  const ingestConcurrency = store.db.kind === 'sqlite' ? 1 : Math.max(1, nonNegative('TRACESPIDER_INGEST_CONCURRENCY', options.ingestConcurrency ?? process.env.TRACESPIDER_INGEST_CONCURRENCY, 4));
+  const ingestQueue = new IngestQueue(async (projectId, events) => store.ingestBatch(projectId, events, { minuteCounts: await hasFrequencyRules(projectId) }), {
+    flushMs: options.ingestFlushMs ?? 25, batchSize: options.ingestBatchSize ?? 200, concurrency: ingestConcurrency,
+  });
   /**
    * Cooldowns are claimed in the database so several instances send each alert once. This bounded local copy of
    * known claims saves the database write for hot issues that are already in cooldown.

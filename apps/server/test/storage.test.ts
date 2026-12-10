@@ -112,3 +112,96 @@ describe('retention', () => {
     });
   });
 });
+
+describe('batch writes', () => {
+  const failure = (type: string, extra: Record<string, unknown> = {}) => parseEvent({
+    exception: { values: [{ type, value: 'boom', stacktrace: { frames: [{ filename: 'src/a.ts', abs_path: 'src/a.ts', function: 'run', lineno: 1, in_app: true }] } }] },
+    ...extra,
+  });
+
+  it('applies a batch that spans new, existing, and resolved issues', async () => {
+    const { app, store, project, count } = await setup(0);
+    await withApp(app, async () => {
+      const [existing] = await store.ingestBatch(project.id, [failure('KnownError', { user: { id: 'u1' }, release: 'web@1' })]);
+      const [resolved] = await store.ingestBatch(project.id, [failure('FixedError', { release: 'web@1' })]);
+      await store.updateIssue(project.id, resolved.issueId, { status: 'resolved' });
+
+      const types = Array.from({ length: 30 }, (_, index) => `NewError${index % 10}`);
+      const repeated = failure('KnownError', { user: { id: 'u2' }, release: 'web@2' });
+      const batch = [
+        ...types.map((type, index) => failure(type, { user: { id: `u${index % 3}` }, release: 'web@2', tags: { shard: String(index % 2) } })),
+        failure('KnownError', { user: { id: 'u1' }, release: 'web@2' }), repeated, { ...repeated },
+        failure('FixedError', { release: 'web@2' }), failure('FixedError', { release: 'web@2' }),
+      ];
+      const results = await store.ingestBatch(project.id, batch);
+
+      assert.equal(results.length, batch.length);
+      assert.equal(results.filter((result) => result.isNew).length, 10, 'one new result per new issue');
+      assert.equal(results.filter((result) => result.isRegression).length, 1, 'the resolved issue reopens once');
+      assert.equal(results.at(-2)?.isRegression, true);
+      const repeat = results[batch.length - 3];
+      assert.equal(repeat.issueId, existing.issueId);
+      assert.equal(repeat.issue, undefined, 'an event ID repeated in the batch is stored once and not alerted on');
+
+      const known = await store.getIssue(project.id, existing.issueId);
+      assert.equal(known?.event_count, 3);
+      assert.equal(known?.affected_users, 2);
+      assert.equal(known?.last_release, 'web@2');
+      assert.equal((await store.getIssue(project.id, resolved.issueId))?.status, 'unresolved');
+      const newIssue = await store.getIssue(project.id, results[0].issueId);
+      assert.equal(newIssue?.event_count, 3);
+      assert.equal(newIssue?.affected_users, 3);
+      assert.equal(await count('SELECT COUNT(*) n FROM issues WHERE project_id=?', [project.id]), 12);
+      assert.equal(await count('SELECT COUNT(*) n FROM events WHERE project_id=?', [project.id]), 2 + batch.length - 1);
+      assert.equal(await count('SELECT COALESCE(SUM(event_count),0) n FROM issue_hourly_stats WHERE project_id=?', [project.id]), 2 + batch.length - 1);
+      assert.equal(await count("SELECT COALESCE(SUM(times_seen),0) n FROM issue_tags WHERE project_id=? AND tag_key='shard'", [project.id]), 30);
+      assert.equal(await count('SELECT COUNT(*) n FROM releases WHERE project_id=?', [project.id]), 2);
+    });
+  });
+
+  it('keeps counts exact when parallel batches create and update the same issues', async () => {
+    const { app, store, project } = await setup(0);
+    await withApp(app, async () => {
+      const batches = Array.from({ length: 6 }, (_, batch) => Array.from({ length: 40 }, (_, index) => failure(`RaceError${(index + batch) % 8}`, { user: { id: `u${index}` } })));
+      const results = (await Promise.all(batches.map((events) => store.ingestBatch(project.id, events)))).flat();
+      const issues = await store.listIssues(project.id, { status: 'all', limit: 50 });
+      assert.equal(issues.length, 8);
+      assert.equal(issues.reduce((total, issue) => total + issue.event_count, 0), 240);
+      assert.equal(results.filter((result) => result.isNew).length, 8);
+      const users = new Map<string, Set<string>>();
+      for (const event of batches.flat()) {
+        const type = event.exception!.values[0].type;
+        users.set(type, (users.get(type) ?? new Set()).add(event.user!.id!));
+      }
+      for (const issue of issues) {
+        assert.equal(issue.event_count, 30);
+        assert.equal(issue.affected_users, users.get(issue.title.split(':')[0])!.size, issue.title);
+      }
+    });
+  });
+});
+
+describe('ingest queue', () => {
+  it('writes up to `concurrency` batches at once and flushes every event', async () => {
+    const { IngestQueue } = await import('../src/ingest-queue.js');
+    let active = 0;
+    let peak = 0;
+    const sizes: number[] = [];
+    const queue = new IngestQueue(async (_projectId, items) => {
+      active++;
+      peak = Math.max(peak, active);
+      sizes.push(items.length);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active--;
+      return items.map((item) => ({ eventId: item.event_id, issueId: 'i', isNew: false, isRegression: false, receivedAt: '', stored: true }));
+    }, { flushMs: 1000, batchSize: 4, concurrency: 2 });
+    const requests = Array.from({ length: 5 }, () => queue.enqueueMany('p', Array.from({ length: 4 }, () => parseEvent({ message: 'x' }))));
+    assert.equal(queue.pending, 20);
+    await queue.flush();
+    const results = await Promise.all(requests);
+    assert.equal(results.flat().length, 20);
+    assert.equal(peak, 2);
+    assert.deepEqual(sizes, [4, 4, 4, 4, 4]);
+    assert.equal(queue.pending, 0);
+  });
+});

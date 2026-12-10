@@ -73,7 +73,7 @@ describe('event ingest', () => {
   });
 
   it('rejects a whole request when the ingest queue cannot hold it', async () => {
-    const queue = new IngestQueue(async (_projectId, items) => items.map(() => ({ eventId: '', issueId: '', isNew: false, isRegression: false, receivedAt: '' })), 1000, 200, 3);
+    const queue = new IngestQueue(async (_projectId, items) => items.map(() => ({ eventId: '', issueId: '', isNew: false, isRegression: false, receivedAt: '' })), { flushMs: 1000, maxPending: 3 });
     await assert.rejects(queue.enqueueMany('p', [1, 2, 3, 4].map(() => parseEvent({ message: 'x' }))), QueueFullError);
     assert.equal(queue.pending, 0);
   });

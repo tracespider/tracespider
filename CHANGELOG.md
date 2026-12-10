@@ -47,6 +47,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 
 ### Changed
 
+- Ingest writes each batch with a fixed number of multi-row statements, however many issues it touches, so batches with many different errors are stored several times faster on Postgres. With Postgres, each instance now writes up to `TRACESPIDER_INGEST_CONCURRENCY` (default 4) batches in parallel. The health endpoint's `ingestPending` now also counts events that are being written.
 - The dashboard, documentation, and all other user-facing text are now in English.
 - The dashboard now uses account sign-in and no longer stores an admin token in the browser.
 - When two-factor authentication is required, only password sessions must set it up first. Single sign-on and passkey sessions are not affected.
@@ -86,6 +87,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 
 ### Fixed
 
+- A write batch that contained the same event ID twice (for example a beacon and its retry arriving together) failed as a whole and was retried indefinitely. The event is now stored once.
 - Fixed the project settings example in the README, which used the wrong API path.
 
 - Fixed the SDK retrying permanent 4xx errors forever, not scheduling the remaining batches, and resending events after a partial success.
