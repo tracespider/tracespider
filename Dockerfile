@@ -6,7 +6,7 @@ COPY apps/server ./apps/server
 RUN npm ci && npm run build && npm prune --omit=dev
 
 FROM node:24-alpine
-ENV NODE_ENV=production TRACESPIDER_DATABASE_URL=/data/tracespider.db
+ENV NODE_ENV=production TRACESPIDER_DATABASE_URL=/data/tracespider.db TRACESPIDER_ARTIFACT_DIR=/data/artifacts
 WORKDIR /app
 RUN mkdir -p /data && chown node:node /data
 COPY --from=build /app/node_modules ./node_modules

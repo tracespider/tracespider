@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { culprit, fingerprintEvent, issueTitle, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { createHash, randomUUID } from 'node:crypto';
+import { culprit, fingerprintEvent, issueTitle, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 
 export interface DbAdapter {
   kind: 'sqlite' | 'postgres';
@@ -8,29 +8,20 @@ export interface DbAdapter {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   transaction<T>(callback: () => Promise<T>): Promise<T>;
 }
+export interface IngestResult { eventId: string; issueId: string; isNew: boolean; isRegression: boolean }
 
-export interface IngestResult {
-  eventId: string;
-  issueId: string;
-  isNew: boolean;
-  isRegression: boolean;
-}
+interface ProjectCacheEntry { value: Project | null; expires: number }
 
 export class Store {
+  private projectCache = new Map<string, ProjectCacheEntry>();
   constructor(readonly db: DbAdapter) {}
-
   init() { return this.db.init(); }
   close() { return this.db.close(); }
 
   async createProject(name: string, settings: Project['settings'] = {}): Promise<Project> {
-    const project: Project = {
-      id: randomUUID(), name, public_key: randomUUID().replaceAll('-', ''),
-      created_at: new Date().toISOString(), settings,
-    };
-    await this.db.query(
-      'INSERT INTO projects (id,name,public_key,created_at,settings_json) VALUES (?,?,?,?,?)',
-      [project.id, name, project.public_key, project.created_at, JSON.stringify(settings)],
-    );
+    const project: Project = { id: uuidV7(), name, public_key: randomUUID().replaceAll('-', ''), created_at: new Date().toISOString(), settings };
+    await this.db.query('INSERT INTO projects (id,name,public_key,created_at,settings_json) VALUES (?,?,?,?,?)', [project.id, name, project.public_key, project.created_at, JSON.stringify(settings)]);
+    this.projectCache.set(project.id, { value: project, expires: Date.now() + 5000 });
     return project;
   }
 
@@ -39,12 +30,24 @@ export class Store {
     if (!current) return null;
     const name = input.name ?? current.name;
     const settings = input.settings ? { ...current.settings, ...input.settings } : current.settings;
+    const updated = { ...current, name, settings };
     await this.db.query('UPDATE projects SET name=?,settings_json=? WHERE id=?', [name, JSON.stringify(settings), id]);
-    return { ...current, name, settings };
+    this.projectCache.set(id, { value: updated, expires: Date.now() + 5000 });
+    return updated;
   }
 
   async getProject(id: string): Promise<Project | null> {
+    const cached = this.projectCache.get(id);
+    if (cached && cached.expires > Date.now()) return cached.value;
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE id=?', [id]);
+    const value = rows[0] ? projectFrom(rows[0]) : null;
+    this.projectCache.set(id, { value, expires: Date.now() + 5000 });
+    if (this.projectCache.size > 1000) this.projectCache.delete(this.projectCache.keys().next().value!);
+    return value;
+  }
+
+  async getProjectByKey(publicKey: string): Promise<Project | null> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE public_key=?', [publicKey]);
     return rows[0] ? projectFrom(rows[0]) : null;
   }
 
@@ -53,51 +56,83 @@ export class Store {
     return rows.map(projectFrom);
   }
 
-  async ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> {
-    const fingerprint = fingerprintEvent(event);
+  ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> { return this.ingestBatch(projectId, [event]).then((results) => results[0]); }
+
+  async ingestBatch(projectId: string, events: TraceSpiderEvent[]): Promise<IngestResult[]> {
+    if (!events.length) return [];
     const receivedAt = new Date().toISOString();
     return this.db.transaction(async () => {
-      const duplicate = await this.db.query<{ issue_id: string }>('SELECT issue_id FROM events WHERE project_id=? AND id=?', [projectId, event.event_id]);
-      if (duplicate[0]) return { eventId: event.event_id, issueId: duplicate[0].issue_id, isNew: false, isRegression: false };
-      const existing = await this.db.query<Record<string, unknown>>(
-        'SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint],
-      );
-      let previous = existing[0] ? issueFrom(existing[0]) : null;
-      let isNew = !previous;
-      let isRegression = previous?.status === 'resolved';
-      let issueId = previous?.id ?? randomUUID();
-      if (event.release) {
-        await this.db.query('INSERT INTO releases (project_id,name,first_seen) VALUES (?,?,?) ON CONFLICT(project_id,name) DO NOTHING', [projectId, event.release, event.timestamp]);
-      }
-      if (!previous) {
-        const inserted = await this.db.query<{ id: string }>(`INSERT INTO issues (id,project_id,fingerprint,title,culprit,level,status,first_seen,last_seen,event_count,affected_users,last_event_id,first_release,last_release,environment) VALUES (?,?,?,?,?,?, 'unresolved',?,?,1,0,?,?,?,?) ON CONFLICT(project_id,fingerprint) DO NOTHING RETURNING id`, [
-          issueId, projectId, fingerprint, issueTitle(event), culprit(event), event.level, event.timestamp, event.timestamp,
-          event.event_id, event.release ?? null, event.release ?? null, event.environment,
+      const results: IngestResult[] = new Array(events.length);
+      const ids = events.map((event) => event.event_id);
+      const duplicates = await this.db.query<{ id: string; issue_id: string }>(`SELECT id,issue_id FROM events WHERE project_id=? AND id IN (${ids.map(() => '?').join(',')})`, [projectId, ...ids]);
+      const duplicateMap = new Map(duplicates.map((row) => [row.id, row.issue_id]));
+      const groups = new Map<string, Array<{ event: TraceSpiderEvent; index: number }>>();
+      events.forEach((event, index) => {
+        const duplicateIssue = duplicateMap.get(event.event_id);
+        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false }; return; }
+        const fingerprint = fingerprintEvent(event);
+        const group = groups.get(fingerprint) ?? [];
+        group.push({ event, index });
+        groups.set(fingerprint, group);
+      });
+
+      for (const [fingerprint, group] of groups) {
+        const existing = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+        let previous = existing[0] ? issueFrom(existing[0]) : null;
+        let issueId = previous?.id ?? uuidV7();
+        let isNew = !previous;
+        let isRegression = previous?.status === 'resolved';
+        const latest = group.reduce((a, b) => a.event.timestamp > b.event.timestamp ? a : b).event;
+        const earliest = group.reduce((a, b) => a.event.timestamp < b.event.timestamp ? a : b).event;
+        if (!previous) {
+          const inserted = await this.db.query<{ id: string }>(`INSERT INTO issues (id,project_id,fingerprint,title,culprit,level,status,first_seen,last_seen,event_count,affected_users,last_event_id,first_release,last_release,environment) VALUES (?,?,?,?,?,?, 'unresolved',?,?,0,0,?,?,?,?) ON CONFLICT(project_id,fingerprint) DO NOTHING RETURNING id`, [
+            issueId, projectId, fingerprint, issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, latest.timestamp,
+            latest.event_id, latest.release ?? null, latest.release ?? null, latest.environment,
+          ]);
+          if (!inserted[0]) {
+            const concurrent = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+            previous = issueFrom(concurrent[0]);
+            issueId = previous.id;
+            isNew = false;
+            isRegression = previous.status === 'resolved';
+          }
+        }
+        for (const release of new Set(group.map(({ event }) => event.release).filter(Boolean))) {
+          await this.db.query('INSERT INTO releases (project_id,name,first_seen) VALUES (?,?,?) ON CONFLICT(project_id,name) DO NOTHING', [projectId, release, earliest.timestamp]);
+        }
+        const userHashes = new Set<string>();
+        for (const { event } of group) {
+          const userKey = event.user?.id ?? event.user?.email ?? event.session_id;
+          if (userKey) userHashes.add(createHash('sha256').update(String(userKey)).digest('hex'));
+        }
+        let newUsers = 0;
+        for (const userHash of userHashes) {
+          const inserted = await this.db.query<{ issue_id: string }>('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id', [issueId, userHash]);
+          if (inserted.length) newUsers++;
+        }
+        await this.db.query(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=?,last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=?`, [
+          issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp,
+          group.length, newUsers, latest.event_id, latest.release ?? null, latest.environment, issueId,
         ]);
-        if (!inserted[0]) {
-          const concurrent = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
-          previous = issueFrom(concurrent[0]);
-          issueId = previous.id;
+        const hourly = new Map<string, number>();
+        for (const { event, index } of group) {
+          await this.db.query('INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)', [
+            event.event_id, projectId, issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event),
+          ]);
+          if (event.level === 'fatal' && event.session_id && event.release) {
+            await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES (?,?,?,?,?, 'crashed') ON CONFLICT(project_id,session_id) DO UPDATE SET status='crashed'`, [projectId, event.session_id, event.release, event.environment, event.timestamp]);
+          }
+          const bucket = event.timestamp.slice(0, 13);
+          hourly.set(bucket, (hourly.get(bucket) ?? 0) + 1);
+          results[index] = { eventId: event.event_id, issueId, isNew: isNew && results[index] === undefined, isRegression: isRegression && results[index] === undefined };
           isNew = false;
-          isRegression = previous.status === 'resolved';
+          isRegression = false;
+        }
+        for (const [bucket, count] of hourly) {
+          await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES (?,?,?,?) ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`, [projectId, issueId, bucket, count]);
         }
       }
-      if (previous) {
-        await this.db.query(`UPDATE issues SET title=?,culprit=?,level=?,last_seen=?,event_count=event_count+1,last_event_id=?,last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=?`, [
-          issueTitle(event), culprit(event), event.level, event.timestamp, event.event_id, event.release ?? null, event.environment, issueId,
-        ]);
-      }
-      const userKey = event.user?.id ?? event.user?.email ?? event.session_id;
-      if (userKey) {
-        const { createHash } = await import('node:crypto');
-        const userHash = createHash('sha256').update(String(userKey)).digest('hex');
-        await this.db.query('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING', [issueId, userHash]);
-        await this.db.query('UPDATE issues SET affected_users=(SELECT COUNT(*) FROM issue_users WHERE issue_id=?) WHERE id=?', [issueId, issueId]);
-      }
-      await this.db.query(`INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,raw_json) VALUES (?,?,?,?,?,?,?,?,?)`, [
-        event.event_id, projectId, issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, JSON.stringify(event),
-      ]);
-      return { eventId: event.event_id, issueId, isNew, isRegression };
+      return results;
     });
   }
 
@@ -124,7 +159,7 @@ export class Store {
   }
 
   async listEvents(projectId: string, issueId: string, limit = 20): Promise<StoredEvent[]> {
-    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, Math.min(limit, 100)]);
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, Math.min(limit, 128)]);
     return rows.map(eventFrom);
   }
 
@@ -133,15 +168,24 @@ export class Store {
     return rows[0] ? eventFrom(rows[0]) : null;
   }
 
-  async stats(projectId: string): Promise<{ events: number; issues: number; unresolved: number; affectedUsers: number; series: Array<{ bucket: string; count: number }> }> {
-    const [events, issues, series] = await Promise.all([
-      this.db.query<{ count: number }>('SELECT COUNT(*) count FROM events WHERE project_id=?', [projectId]),
-      this.db.query<{ count: number; unresolved: number; users: number }>(`SELECT COUNT(*) count,COALESCE(SUM(CASE WHEN status='unresolved' THEN 1 ELSE 0 END),0) unresolved,COALESCE(SUM(affected_users),0) users FROM issues WHERE project_id=?`, [projectId]),
-      this.db.query<{ bucket: string; count: number }>(`SELECT substr(timestamp,1,13) bucket,COUNT(*) count FROM events WHERE project_id=? AND timestamp>=? GROUP BY bucket ORDER BY bucket`, [projectId, new Date(Date.now() - 7 * 86400_000).toISOString()]),
+  async getTraceEvents(projectId: string, traceId: string, excludeId?: string): Promise<StoredEvent[]> {
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND trace_id=? AND id!=? ORDER BY timestamp LIMIT 10', [projectId, traceId, excludeId ?? '']);
+    return rows.map(eventFrom);
+  }
+
+  async recordSession(projectId: string, input: { session_id: string; release: string; environment: string; started_at: string }): Promise<void> {
+    await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES (?,?,?,?,?, 'ok') ON CONFLICT(project_id,session_id) DO NOTHING`, [projectId, input.session_id, input.release, input.environment, input.started_at]);
+  }
+
+  async stats(projectId: string): Promise<{ events: number; issues: number; unresolved: number; affectedUsers: number; crashFreeSessions: number | null; series: Array<{ bucket: string; count: number }> }> {
+    const [totals, series, sessions] = await Promise.all([
+      this.db.query<{ count: number; unresolved: number; users: number; events: number }>(`SELECT COUNT(*) count,COALESCE(SUM(CASE WHEN status='unresolved' THEN 1 ELSE 0 END),0) unresolved,COALESCE(SUM(affected_users),0) users,COALESCE(SUM(event_count),0) events FROM issues WHERE project_id=?`, [projectId]),
+      this.db.query<{ bucket: string; count: number }>(`SELECT hour_bucket bucket,SUM(event_count) count FROM issue_hourly_stats WHERE project_id=? AND hour_bucket>=? GROUP BY hour_bucket ORDER BY hour_bucket`, [projectId, new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 13)]),
+      this.db.query<{ total: number; crashed: number }>(`SELECT COUNT(*) total,COALESCE(SUM(CASE WHEN status='crashed' THEN 1 ELSE 0 END),0) crashed FROM sessions WHERE project_id=?`, [projectId]),
     ]);
     return {
-      events: Number(events[0]?.count ?? 0), issues: Number(issues[0]?.count ?? 0),
-      unresolved: Number(issues[0]?.unresolved ?? 0), affectedUsers: Number(issues[0]?.users ?? 0),
+      events: Number(totals[0]?.events ?? 0), issues: Number(totals[0]?.count ?? 0), unresolved: Number(totals[0]?.unresolved ?? 0), affectedUsers: Number(totals[0]?.users ?? 0),
+      crashFreeSessions: Number(sessions[0]?.total ?? 0) ? Math.round((1 - Number(sessions[0]?.crashed ?? 0) / Number(sessions[0].total)) * 10000) / 100 : null,
       series: series.map((row) => ({ bucket: row.bucket, count: Number(row.count) })),
     };
   }
@@ -156,17 +200,22 @@ export class Store {
   }
 
   async createAgentRun(project: Project, issue: Issue, eventId: string, trigger: AgentRun['trigger']): Promise<AgentRun> {
-    const run: AgentRun = { id: randomUUID(), project_id: project.id, issue_id: issue.id, event_id: eventId, status: 'queued', trigger, created_at: new Date().toISOString() };
+    const active = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE issue_id=? AND (status IN ('queued','running') OR (status='succeeded' AND pr_url IS NOT NULL)) ORDER BY created_at DESC LIMIT 1`, [issue.id]);
+    if (active[0]) return agentFrom(active[0]);
+    const run: AgentRun = { id: uuidV7(), project_id: project.id, issue_id: issue.id, event_id: eventId, status: 'queued', trigger, created_at: new Date().toISOString() };
     await this.db.query('INSERT INTO agent_runs (id,project_id,issue_id,event_id,status,trigger,created_at) VALUES (?,?,?,?,?,?,?)', [run.id, project.id, issue.id, eventId, run.status, trigger, run.created_at]);
     return run;
   }
 
   async claimAgentRun(): Promise<AgentRun | null> {
     return this.db.transaction(async () => {
+      if (this.db.kind === 'postgres') {
+        const rows = await this.db.query<Record<string, unknown>>(`UPDATE agent_runs SET status='running',started_at=? WHERE id=(SELECT id FROM agent_runs WHERE status='queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [new Date().toISOString()]);
+        return rows[0] ? agentFrom(rows[0]) : null;
+      }
       const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE status='queued' ORDER BY created_at LIMIT 1`);
       if (!rows[0]) return null;
-      const run = agentFrom(rows[0]);
-      const updated = await this.db.query(`UPDATE agent_runs SET status='running',started_at=? WHERE id=? AND status='queued' RETURNING *`, [new Date().toISOString(), run.id]);
+      const updated = await this.db.query(`UPDATE agent_runs SET status='running',started_at=? WHERE id=? AND status='queued' RETURNING *`, [new Date().toISOString(), text(rows[0].id)]);
       return updated[0] ? agentFrom(updated[0]) : null;
     });
   }
@@ -182,18 +231,32 @@ export class Store {
     return rows.map(agentFrom);
   }
 
+  async countRecentAutoAgentRuns(projectId: string, since: string): Promise<number> {
+    const rows = await this.db.query<{ count: number }>(`SELECT COUNT(*) count FROM agent_runs WHERE project_id=? AND trigger='auto' AND created_at>=?`, [projectId, since]);
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  async recoverStaleAgentRuns(before: string): Promise<void> {
+    await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error='Worker stopped or timed out before completion.' WHERE status='running' AND started_at<?`, [new Date().toISOString(), before]);
+  }
+
   async prune(before: string): Promise<number> {
-    const rows = await this.db.query<{ id: string }>('SELECT id FROM events WHERE timestamp<? LIMIT 10000', [before]);
-    if (!rows.length) return 0;
-    await this.db.query(`DELETE FROM events WHERE id IN (${rows.map(() => '?').join(',')})`, rows.map((row) => row.id));
-    return rows.length;
+    let total = 0;
+    for (let batch = 0; batch < 100; batch++) {
+      const rows = await this.db.query<{ id: string }>('SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000', [before]);
+      if (!rows.length) break;
+      await this.db.query(`DELETE FROM events WHERE id IN (${rows.map(() => '?').join(',')})`, rows.map((row) => row.id));
+      total += rows.length;
+      if (rows.length < 2000) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    return total;
   }
 }
 
 function projectFrom(row: Record<string, unknown>): Project {
   return { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };
 }
-
 function issueFrom(row: Record<string, unknown>): Issue {
   return {
     id: text(row.id), project_id: text(row.project_id), fingerprint: text(row.fingerprint), title: text(row.title), culprit: text(row.culprit),
@@ -202,11 +265,9 @@ function issueFrom(row: Record<string, unknown>): Issue {
     first_release: optional(row.first_release), last_release: optional(row.last_release), environment: optional(row.environment),
   };
 }
-
 function eventFrom(row: Record<string, unknown>): StoredEvent {
   return { ...JSON.parse(text(row.raw_json)), project_id: text(row.project_id), issue_id: text(row.issue_id), received_at: text(row.received_at) };
 }
-
 function agentFrom(row: Record<string, unknown>): AgentRun {
   return {
     id: text(row.id), project_id: text(row.project_id), issue_id: text(row.issue_id), event_id: text(row.event_id), status: row.status as AgentRun['status'],
@@ -214,6 +275,5 @@ function agentFrom(row: Record<string, unknown>): AgentRun {
     branch: optional(row.branch), pr_url: optional(row.pr_url), error: optional(row.error), output: optional(row.output),
   };
 }
-
 function text(value: unknown): string { return String(value); }
 function optional(value: unknown): string | undefined { return value == null ? undefined : String(value); }

@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { Issue, Project, StoredEvent } from '@tracespider/core';
 
-export async function sendAlert(project: Project, issue: Issue, event: StoredEvent, trigger: 'new' | 'regression'): Promise<void> {
+export async function sendAlert(project: Project, issue: Issue, event: StoredEvent, trigger: 'new' | 'regression' | 'spike'): Promise<void> {
   const webhook = project.settings.alertWebhook;
   if (!webhook?.url || (webhook.triggers && !webhook.triggers.includes(trigger))) return;
   const body = JSON.stringify({ type: `issue.${trigger}`, project: { id: project.id, name: project.name }, issue, event: { id: event.event_id, timestamp: event.timestamp, release: event.release, environment: event.environment, url: event.request?.url } });

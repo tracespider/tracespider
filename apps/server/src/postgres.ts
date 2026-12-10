@@ -14,6 +14,8 @@ export class PostgresAdapter implements DbAdapter {
 
   async init(): Promise<void> {
     for (const statement of schema) await this.pool.query(statement);
+    await this.pool.query('ALTER TABLE events ADD COLUMN IF NOT EXISTS trace_id TEXT');
+    await this.pool.query('CREATE INDEX IF NOT EXISTS events_trace ON events(project_id,trace_id,timestamp)');
   }
 
   async close(): Promise<void> { await this.pool.end(); }

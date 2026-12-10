@@ -84,7 +84,7 @@ npm run changeset
 - `minor`：向后兼容的新功能；0.x 阶段也可包含仍需注意的改动。
 - `major`：破坏性变更；1.0.0 前应谨慎评估影响。
 
-`core` 与 `sdk` 是 fixed 组，只需选择其中一个，两者会保持同版本。提交生成的 `.changeset/*.md` 与代码：
+`core` 与 `sdk` 是 fixed 组，只需选择其中一个，两者会保持同版本。公共包的版本号和包内 CHANGELOG 由 Changesets 生成；根目录 `CHANGELOG.md` 则按 Keep a Changelog 记录整个仓库每次提交的改动，两者都需要维护。提交生成的 `.changeset/*.md` 与代码：
 
 ```bash
 git add .

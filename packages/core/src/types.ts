@@ -8,6 +8,7 @@ export interface StackFrame {
   colno?: number;
   abs_path?: string;
   in_app?: boolean;
+  async?: boolean;
   context_line?: string;
   pre_context?: string[];
   post_context?: string[];
@@ -38,6 +39,8 @@ export interface TraceSpiderEvent {
   message?: string;
   logger?: string;
   release?: string;
+  commit?: string;
+  debug_id?: string;
   environment: string;
   server_name?: string;
   transaction?: string;
@@ -69,8 +72,20 @@ export interface Project {
   settings: {
     allowedOrigins?: string[];
     sampleRate?: number;
-    alertWebhook?: { url: string; secret?: string; triggers?: Array<'new' | 'regression'> };
+    alertWebhook?: { url: string; secret?: string; triggers?: Array<'new' | 'regression' | 'spike'> };
+    alertCooldownMinutes?: number;
     autoAgent?: boolean;
+    inboundFilters?: boolean;
+    agent?: {
+      targetRepo?: string;
+      command?: string;
+      baseBranch?: string;
+      verifyCommand?: string;
+      mode?: 'draft' | 'pr' | 'branch';
+      passEnv?: string[];
+      minEvents?: number;
+      maxPerHour?: number;
+    };
   };
 }
 

@@ -1,7 +1,11 @@
 import { BaseClient, type ClientOptions, type Scope } from './client.js';
-import type { JsonObject } from '@tracespider/core';
+import { eventId, type JsonObject } from '@tracespider/core';
 
-export interface BrowserOptions extends ClientOptions { autoInstrument?: boolean }
+export interface BrowserOptions extends ClientOptions {
+  autoInstrument?: boolean;
+  tracePropagationTargets?: Array<string | RegExp>;
+  captureDomSnapshot?: boolean;
+}
 let defaultClient: BrowserClient | undefined;
 
 export class BrowserClient extends BaseClient {
@@ -11,6 +15,7 @@ export class BrowserClient extends BaseClient {
     super(options);
     this.addBreadcrumb({ category: 'navigation', type: 'navigation', message: 'Page loaded', data: { url: location.href } });
     if (options.autoInstrument !== false) this.instrument();
+    this.reportSession();
   }
 
   platform() { return 'javascript' as const; }
@@ -29,16 +34,15 @@ export class BrowserClient extends BaseClient {
 
   capture(partial: Parameters<BaseClient['capture']>[0]): string {
     partial.session_id ??= sessionId();
+    if ((this.options as BrowserOptions).captureDomSnapshot) {
+      partial.extra = { ...partial.extra, dom_snapshot: domSnapshot() };
+    }
     return super.capture(partial);
   }
 
   private instrument(): void {
-    this.on(window, 'error', (event) => {
-      this.captureException(event.error ?? event.message, { type: 'window.onerror', handled: false });
-    });
-    this.on(window, 'unhandledrejection', (event: PromiseRejectionEvent) => {
-      this.captureException(event.reason, { type: 'unhandledrejection', handled: false });
-    });
+    this.on(window, 'error', (event) => this.captureException(event.error ?? event.message, { type: 'window.onerror', handled: false }));
+    this.on(window, 'unhandledrejection', (event: PromiseRejectionEvent) => this.captureException(event.reason, { type: 'unhandledrejection', handled: false }));
     this.on(document, 'click', (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
@@ -55,13 +59,40 @@ export class BrowserClient extends BaseClient {
       this.cleanups.push(() => { history[method] = original; });
     }
     this.instrumentFetch();
+    this.instrumentXhr();
     this.instrumentConsole();
-    this.on(window, 'pagehide', () => { void this.flush(); });
+    this.on(window, 'pagehide', () => this.flushPageHide());
+  }
+
+  private reportSession(): void {
+    if (!this.options.release) return;
+    const endpoint = this.dsn.endpoint.replace(/\/events$/, '/sessions');
+    void fetch(endpoint, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-tracespider-key': this.dsn.publicKey }, keepalive: true,
+      body: JSON.stringify({ session_id: sessionId(), release: this.options.release, environment: this.options.environment ?? 'production', started_at: new Date().toISOString() }),
+    }).catch((error) => this['log'](error));
   }
 
   private navigation(type: string): void {
     this.addBreadcrumb({ category: 'navigation', type: 'navigation', message: `Navigation (${type})`, data: { url: location.href } });
     this.setTag('route', location.pathname);
+  }
+
+  private traceHeaders(url: string): Record<string, string> {
+    const targets = (this.options as BrowserOptions).tracePropagationTargets;
+    let allowed = !targets;
+    if (targets) {
+      try {
+        const target = new URL(url, location.href);
+        allowed = targets.some((item) => typeof item === 'string' ? target.origin === item || target.href.startsWith(item) : item.test(target.href));
+      } catch { allowed = false; }
+    } else {
+      try { allowed = new URL(url, location.href).origin === location.origin; } catch { allowed = false; }
+    }
+    if (!allowed) return {};
+    const traceId = eventId();
+    this.currentScope().trace_id = traceId;
+    return { traceparent: `00-${traceId}-${eventId().slice(0, 16)}-01` };
   }
 
   private instrumentFetch(): void {
@@ -73,9 +104,17 @@ export class BrowserClient extends BaseClient {
       const url = request?.url ?? String(input);
       if (url.startsWith(client.dsn.endpoint)) return original.call(this, input, init);
       const started = Date.now();
+      const trace = client['traceHeaders'](url);
+      const headers = new Headers(init?.headers ?? request?.headers);
+      Object.entries(trace).forEach(([key, value]) => headers.set(key, value));
       try {
-        const response = await original.call(this, input, init);
-        client.addBreadcrumb({ category: 'http', type: 'http', level: response.status >= 400 ? 'warning' : 'info', message: `${method} ${url} → ${response.status}`, data: { method, url, status: response.status, duration_ms: Date.now() - started } });
+        const response = await original.call(this, input, { ...init, headers });
+        const data: JsonObject = { method, url, status: response.status, duration_ms: Date.now() - started };
+        if (response.status >= 400) {
+          data.request_id = response.headers.get('x-request-id') ?? undefined;
+          data.response_summary = await response.clone().text().then((text) => text.slice(0, 512)).catch(() => undefined);
+        }
+        client.addBreadcrumb({ category: 'http', type: 'http', level: response.status >= 400 ? 'warning' : 'info', message: `${method} ${url} → ${response.status}`, data });
         return response;
       } catch (error) {
         client.addBreadcrumb({ category: 'http', type: 'http', level: 'error', message: `${method} ${url} failed`, data: { method, url, duration_ms: Date.now() - started } });
@@ -83,6 +122,33 @@ export class BrowserClient extends BaseClient {
       }
     };
     this.cleanups.push(() => { window.fetch = original; });
+  }
+
+  private instrumentXhr(): void {
+    const client = this;
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalSend = XMLHttpRequest.prototype.send;
+    const requests = new WeakMap<XMLHttpRequest, { method: string; url: string; started: number }>();
+    XMLHttpRequest.prototype.open = function (method: string, url: string | URL, async?: boolean, username?: string | null, password?: string | null) {
+      requests.set(this, { method, url: String(url), started: Date.now() });
+      return originalOpen.call(this, method, url, async ?? true, username, password);
+    };
+    XMLHttpRequest.prototype.send = function (...args) {
+      const metadata = requests.get(this);
+      if (metadata) {
+        Object.entries(client['traceHeaders'](metadata.url)).forEach(([key, value]) => this.setRequestHeader(key, value));
+        this.addEventListener('loadend', () => {
+          const data: JsonObject = { ...metadata, duration_ms: Date.now() - metadata.started, status: this.status };
+          if (this.status >= 400) {
+            data.request_id = this.getResponseHeader('x-request-id') ?? undefined;
+            if (!this.responseType || this.responseType === 'text') data.response_summary = String(this.responseText).slice(0, 512);
+          }
+          client.addBreadcrumb({ category: 'http', type: 'http', level: this.status >= 400 ? 'warning' : 'info', message: `${metadata.method} ${metadata.url} → ${this.status}`, data });
+        });
+      }
+      return originalSend.apply(this, args);
+    };
+    this.cleanups.push(() => { XMLHttpRequest.prototype.open = originalOpen; XMLHttpRequest.prototype.send = originalSend; });
   }
 
   private instrumentConsole(): void {
@@ -94,6 +160,33 @@ export class BrowserClient extends BaseClient {
       };
       this.cleanups.push(() => { console[level] = original; });
     }
+  }
+
+  private flushPageHide(): void {
+    if (typeof navigator.sendBeacon !== 'function') { void this.flush(); return; }
+    const events = this.takeQueuedEvents();
+    const unsent: typeof events = [];
+    let batch: typeof events = [];
+    let size = 2;
+    const flushBatch = () => {
+      if (!batch.length) return;
+      const body = JSON.stringify({ events: batch });
+      if (!navigator.sendBeacon(`${this.dsn.endpoint}?public_key=${encodeURIComponent(this.dsn.publicKey)}`, body)) unsent.push(...batch);
+      batch = [];
+      size = 2;
+    };
+    for (const event of events) {
+      let candidate = event;
+      while (candidate.breadcrumbs.length && JSON.stringify(candidate).length > 45_000) {
+        candidate = { ...candidate, breadcrumbs: candidate.breadcrumbs.slice(1) };
+      }
+      const eventSize = JSON.stringify(candidate).length;
+      if (size + eventSize > 55_000) flushBatch();
+      batch.push(candidate);
+      size += eventSize;
+    }
+    flushBatch();
+    this.restoreEvents(unsent);
   }
 
   private on<K extends keyof WindowEventMap>(target: Window, type: K, listener: (event: WindowEventMap[K]) => void): void;
@@ -121,6 +214,18 @@ export function setUser(user: Scope['user']): void { required().setUser(user); }
 export function setTag(key: string, value: string): void { required().setTag(key, value); }
 export function setContext(key: string, value: JsonObject): void { required().setContext(key, value); }
 export function flush(): Promise<void> { return required().flush(); }
+export function captureReactError(error: unknown, info: { componentStack?: string }): string {
+  const client = required();
+  client.setContext('react', { component_stack: info.componentStack });
+  return client.captureException(error);
+}
+export function createVueErrorHandler(): (error: unknown, instance: { $options?: { name?: string; _componentTag?: string }; $props?: Record<string, unknown> } | null, info: string) => void {
+  return (error, instance, info) => {
+    const client = required();
+    client.setContext('vue', { component: instance?.$options?.name ?? instance?.$options?._componentTag, props_keys: Object.keys(instance?.$props ?? {}), info });
+    client.captureException(error);
+  };
+}
 function required(): BrowserClient { if (!defaultClient) throw new Error('Call init() first'); return defaultClient; }
 
 function sessionId(): string {
@@ -133,7 +238,24 @@ function sessionId(): string {
 
 function selector(element: Element): string {
   if (element.id) return `#${element.id}`;
-  const label = element.getAttribute('data-tracespider-label') ?? element.getAttribute('aria-label');
-  const name = element.tagName.toLowerCase();
-  return `${name}${label ? `[label=${JSON.stringify(label)}]` : ''}`.slice(0, 256);
+  const parts: string[] = [];
+  let current: Element | null = element;
+  while (current && parts.length < 3) {
+    const tag = current.tagName.toLowerCase();
+    const semantic = current.getAttribute('data-testid') ?? current.getAttribute('data-tracespider-label') ?? current.getAttribute('aria-label') ?? current.getAttribute('name') ?? current.getAttribute('role');
+    const suffix = semantic ? `[${JSON.stringify(semantic.slice(0, 80))}]` : current.classList.length ? `.${[...current.classList].slice(0, 2).join('.')}` : '';
+    parts.unshift(`${tag}${suffix}`);
+    current = current.parentElement;
+  }
+  const visibleText = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? '' : (element.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 80);
+  return `${parts.join(' > ')}${visibleText ? ` (${JSON.stringify(visibleText)})` : ''}`.slice(0, 300);
+}
+
+function domSnapshot(): JsonObject[] {
+  const nodes: JsonObject[] = [];
+  for (const element of document.body?.querySelectorAll('main,form,button,a,input,select,[role],[data-testid]') ?? []) {
+    if (nodes.length >= 100) break;
+    nodes.push({ tag: element.tagName.toLowerCase(), role: element.getAttribute('role'), test_id: element.getAttribute('data-testid'), name: element.getAttribute('name'), text: element instanceof HTMLInputElement ? undefined : (element.textContent ?? '').trim().slice(0, 80) });
+  }
+  return nodes;
 }

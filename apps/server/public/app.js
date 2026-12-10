@@ -34,7 +34,9 @@ async function refresh() {
   if (!state.project) return showSetup();
   showView('issues');
   const [stats, data] = await Promise.all([json(`${projectPath()}/stats`), json(`${projectPath()}/issues?status=${state.status}&query=${encodeURIComponent(state.query)}`)]);
-  $('#metrics').innerHTML = [['未解决 Issue', stats.unresolved], ['总事件', stats.events], ['累计 Issue', stats.issues], ['影响用户', stats.affectedUsers]].map(([label, value]) => `<div class="metric"><span>${label}</span><strong>${Number(value).toLocaleString()}</strong></div>`).join('');
+  const metrics = [['未解决 Issue', stats.unresolved], ['总事件', stats.events], ['累计 Issue', stats.issues], ['影响用户', stats.affectedUsers]];
+  if (stats.crashFreeSessions !== null) metrics.push(['无崩溃会话率', `${stats.crashFreeSessions}%`]);
+  $('#metrics').innerHTML = metrics.map(([label, value]) => `<div class="metric"><span>${label}</span><strong>${typeof value === 'number' ? Number(value).toLocaleString() : esc(value)}</strong></div>`).join('');
   $('#nav-count').textContent = stats.unresolved;
   renderIssues(data.issues);
 }
