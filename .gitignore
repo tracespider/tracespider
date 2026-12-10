@@ -2,7 +2,6 @@ node_modules/
 dist/
 *.tsbuildinfo
 .tracespider/
-.watchlight/
 coverage/
 .DS_Store
 *.log
