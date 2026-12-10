@@ -8,7 +8,9 @@ export type Condition =
   | { kind: 'column'; column: 'level' | 'environment' | 'first_release'; value: string; negate: boolean }
   | { kind: 'tag'; key: string; value: string; negate: boolean }
   | { kind: 'number'; column: 'event_count' | 'affected_users'; op: Comparison; value: number }
-  | { kind: 'time'; column: 'first_seen' | 'last_seen'; op: '>=' | '<'; value: string };
+  | { kind: 'time'; column: 'first_seen' | 'last_seen'; op: '>=' | '<'; value: string }
+  /** `me`, `none`, `any`, or an account email. */
+  | { kind: 'assignee'; value: string; negate: boolean };
 
 export interface IssueQuery { status?: Issue['status'] | 'all'; text: string[]; conditions: Condition[] }
 
@@ -39,9 +41,13 @@ export function parseIssueQuery(input: string, now = Date.now()): IssueQuery {
     const value = unquote(rawValue);
     if (!value || TEXT_KEYS.has(key)) { query.text.push(whole); continue; }
     const negate = bang === '!';
-    if (key === 'is') {
-      if (negate || !STATUSES.has(value)) throw new SearchError(`is: accepts unresolved, resolved, ignored, or all`);
+    if (key === 'is' && (value === 'assigned' || value === 'unassigned')) {
+      query.conditions.push({ kind: 'assignee', value: value === 'assigned' ? 'any' : 'none', negate });
+    } else if (key === 'is') {
+      if (negate || !STATUSES.has(value)) throw new SearchError(`is: accepts unresolved, resolved, ignored, all, assigned, or unassigned`);
       query.status = value as IssueQuery['status'];
+    } else if (key === 'assigned' || key === 'assignee') {
+      query.conditions.push({ kind: 'assignee', value: value === 'me' || value === 'none' ? value : value.slice(0, 254), negate });
     } else if (key === 'level') {
       if (!LEVELS.has(value as Level)) throw new SearchError(`level: accepts ${[...LEVELS].join(', ')}`);
       query.conditions.push({ kind: 'column', column: 'level', value, negate });

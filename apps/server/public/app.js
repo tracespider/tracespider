@@ -1,4 +1,4 @@
-const state = { session: null, permissions: new Set(), projects: [], project: null, status: 'unresolved', query: '', issue: null, events: [], view: 'issues', auditBefore: null };
+const state = { session: null, permissions: new Set(), projects: [], project: null, status: 'unresolved', query: '', sort: 'last_seen', issue: null, events: [], eventIndex: 0, moreEvents: false, tags: [], assignees: null, view: 'issues', auditBefore: null };
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 const time = (value) => new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
@@ -47,6 +47,7 @@ async function boot() {
   try { session = await json('/auth/session'); } catch (error) { showAuth('login'); $('#auth-error').textContent = error.message; return; }
   state.session = session;
   state.permissions = new Set(session.permissions);
+  state.assignees = null;
   const ssoName = session.oidc?.enabled ? `Sign in with ${session.oidc.name}` : '';
   $('#sso-login').hidden = !ssoName; $('#sso-login').textContent = ssoName;
   $('#invite-sso').hidden = !ssoName; $('#invite-sso a').textContent = ssoName && `Accept invitation with ${session.oidc.name}`;
@@ -174,17 +175,26 @@ function renderProjects() {
 async function refresh() {
   if (!state.project) return showSetup();
   showView('issues');
-  const [stats, data] = await Promise.all([json(`${projectPath()}/stats`), json(`${projectPath()}/issues?status=${state.status}&query=${encodeURIComponent(state.query)}`)]);
+  const issues = json(`${projectPath()}/issues?status=${state.status}&sort=${state.sort}&query=${encodeURIComponent(state.query)}`)
+    .catch((error) => error.code === 'invalid_search' ? { issues: [], searchError: error.message } : Promise.reject(error));
+  const [stats, data] = await Promise.all([json(`${projectPath()}/stats`), issues, loadAssignees()]);
   const metrics = [['Unresolved issues', stats.unresolved], ['Total events', stats.events], ['All issues', stats.issues], ['Affected users', stats.affectedUsers]];
   if (stats.crashFreeSessions !== null) metrics.push(['Crash-free sessions', `${stats.crashFreeSessions}%`]);
   $('#metrics').innerHTML = metrics.map(([label, value]) => `<div class="metric"><span>${label}</span><strong>${typeof value === 'number' ? Number(value).toLocaleString() : esc(value)}</strong></div>`).join('');
   $('#nav-count').textContent = stats.unresolved;
-  renderTrend(stats.series);
-  renderIssues(data.issues);
+  renderTrend(stats.series, $('#trend'), 'Events per hour · last 7 days');
+  renderIssues(data.issues, data.searchError);
 }
 
+/** Accounts issues can be assigned to; loaded once per sign-in. */
+async function loadAssignees() {
+  if (!state.assignees) state.assignees = (await json('/assignees').catch(() => ({ assignees: [] }))).assignees;
+  return state.assignees;
+}
+const assigneeName = (id) => state.assignees?.find((user) => user.id === id)?.name || 'an inactive account';
+
 /** Events per hour for the last 7 days, from the hourly buckets the server keeps after raw events expire. */
-function renderTrend(series) {
+function renderTrend(series, card, title) {
   const HOURS = 168;
   const counts = new Map(series.map((row) => [row.bucket, row.count]));
   const currentHour = Math.floor(Date.now() / 3600_000) * 3600_000;
@@ -193,8 +203,7 @@ function renderTrend(series) {
     return { date, count: counts.get(date.toISOString().slice(0, 13)) || 0 };
   });
   const total = points.reduce((sum, point) => sum + point.count, 0);
-  const card = $('#trend');
-  card.innerHTML = '<h3>Events per hour · last 7 days</h3>';
+  card.innerHTML = `<h3>${esc(title)}</h3>`;
   if (!total) { card.insertAdjacentHTML('beforeend', '<div class="trend-empty">No events in the last 7 days</div>'); return; }
 
   const max = Math.max(...points.map((point) => point.count));
@@ -270,35 +279,121 @@ function renderTrend(series) {
   });
 }
 
-function renderIssues(issues) {
-  $('#issue-list').innerHTML = issues.length ? issues.map((issue) => `<button class="issue-row" data-issue="${esc(issue.id)}"><span><span class="issue-title"><i class="level"></i>${esc(issue.title)}</span><span class="issue-meta">${esc(issue.culprit)} · ${esc(issue.last_release || 'No release')} · ${esc(issue.environment)}</span></span><span class="number">${issue.event_count}</span><span class="number users">${issue.affected_users}</span><span class="number last-seen">${time(issue.last_seen)}</span></button>`).join('') : '<div class="empty">All quiet. No matching errors.</div>';
+function renderIssues(issues, searchError) {
+  if (searchError) { $('#issue-list').innerHTML = `<div class="empty"><span class="error-text">${esc(searchError)}</span></div>`; return; }
+  $('#issue-list').innerHTML = issues.length ? issues.map((issue) => `<button class="issue-row" data-issue="${esc(issue.id)}"><span><span class="issue-title"><i class="level"></i>${esc(issue.title)}</span><span class="issue-meta">${esc(issue.culprit)} · ${esc(issue.last_release || 'No release')} · ${esc(issue.environment)}${issue.status !== 'unresolved' && state.status === 'all' ? ` · ${esc(statusText(issue))}` : ''}${issue.assignee_id ? ` · Assigned to ${esc(assigneeName(issue.assignee_id))}` : ''}</span></span><span class="number">${issue.event_count.toLocaleString()}</span><span class="number users">${issue.affected_users.toLocaleString()}</span><span class="number last-seen">${time(issue.last_seen)}</span></button>`).join('') : '<div class="empty">All quiet. No matching errors.</div>';
+}
+
+function statusText(issue) {
+  if (issue.status === 'resolved' && issue.resolved_in) return issue.resolved_in.mode === 'next_release' ? `Resolved in the release after ${issue.resolved_in.release}` : `Resolved in ${issue.resolved_in.release}`;
+  if (issue.status === 'ignored' && issue.ignore_until) {
+    const until = issue.ignore_until;
+    const parts = [until.time && time(until.time), until.event_count && `${until.event_count.toLocaleString()} events`, until.affected_users && `${until.affected_users.toLocaleString()} users`].filter(Boolean);
+    return `Ignored until ${parts.join(' or ')}`;
+  }
+  return { unresolved: 'Unresolved', resolved: 'Resolved', ignored: 'Ignored' }[issue.status] || issue.status;
 }
 
 async function openIssue(id) {
-  const data = await json(`${projectPath()}/issues/${id}`);
-  state.issue = data.issue; state.events = data.events;
+  const [data, tags, stats] = await Promise.all([json(`${issuePath(id)}`), json(`${issuePath(id)}/tags`), json(`${issuePath(id)}/stats?hours=168`), loadAssignees()]);
+  Object.assign(state, { issue: data.issue, events: data.events, eventIndex: 0, moreEvents: data.events.length === 20, tags: tags.tags, issueSeries: stats.series });
   showView('detail');
   renderDetail();
 }
+const issuePath = (id = state.issue.id) => `${projectPath()}/issues/${encodeURIComponent(id)}`;
+
+/** Search term for one tag value, quoted when it contains spaces or quotes. */
+const tagSearch = (key, value) => `${key}:${/[\s"]/.test(value) ? `"${value.replace(/["\\]/g, '\\$&')}"` : value}`;
+const share = (count, total) => { const value = (count / total) * 100; return value < 1 ? '<1%' : `${Math.round(value)}%`; };
+
+function statusControls(issue) {
+  if (!can('issue:write')) return '';
+  if (issue.status !== 'unresolved') return '<button id="reopen">Reopen</button>';
+  return `<select id="status-action" aria-label="Resolve or ignore this issue"><option value="">Resolve or ignore…</option>
+    <optgroup label="Resolve"><option value="resolve">Resolve now</option>${issue.last_release ? `<option value="resolve-next">In the next release (after ${esc(issue.last_release)})</option>` : ''}<option value="resolve-release">In a specific release…</option></optgroup>
+    <optgroup label="Ignore"><option value="ignore">Ignore</option><option value="ignore-60">For 1 hour</option><option value="ignore-1440">For 24 hours</option><option value="ignore-10080">For 7 days</option><option value="ignore-events">Until 100 more events</option><option value="ignore-users">Until 10 more users</option></optgroup></select>`;
+}
+
+function assigneeControl(issue) {
+  if (!can('issue:write')) return issue.assignee_id ? `<span class="tag">Assigned to ${esc(assigneeName(issue.assignee_id))}</span>` : '';
+  const known = state.assignees.some((user) => user.id === issue.assignee_id);
+  return `<select id="assignee" aria-label="Assignee"><option value="">Unassigned</option>${issue.assignee_id && !known ? `<option value="${esc(issue.assignee_id)}" selected>Inactive account</option>` : ''}${state.assignees.map((user) => `<option value="${esc(user.id)}" ${user.id === issue.assignee_id ? 'selected' : ''}>${esc(user.name)}</option>`).join('')}</select>`;
+}
+
+function tagsCard() {
+  const tags = state.tags.filter((tag) => tag.values.length);
+  if (!tags.length) return '<section class="card facets"><h3>Tags</h3><p class="issue-meta">No tags yet. Tags are recorded for events received from this version on.</p></section>';
+  return `<section class="card facets"><h3>Tags · share of events</h3>${tags.map((tag) => `<div class="facet"><div class="facet-key">${esc(tag.key)}${tag.distinct > 5 ? ` <span>· ${tag.distinct.toLocaleString()} values</span>` : ''}</div>${tag.values.slice(0, 5).map((item) => `<button class="facet-value" data-search="${esc(tagSearch(tag.key, item.value))}" data-share="${(item.count / tag.total) * 100}" title="${esc(`${item.count.toLocaleString()} of ${tag.total.toLocaleString()} events. Click to find issues with ${tagSearch(tag.key, item.value)}`)}"><span class="facet-bar"></span><span class="facet-label">${esc(item.value)}</span><span class="number">${share(item.count, tag.total)}</span></button>`).join('')}</div>`).join('')}</section>`;
+}
 
 function renderDetail() {
-  const issue = state.issue; const event = state.events[0]; const exception = event?.exception?.values.at(-1); const frames = exception?.stacktrace?.frames || [];
-  const actions = `<button class="secondary" id="copy-ai">Copy AI reproduction log</button>${can('agent:run') ? '<button class="secondary" id="agent-run">Agent fix PR</button>' : ''}${can('issue:write') ? `<button id="toggle-status">${issue.status === 'resolved' ? 'Reopen' : 'Mark resolved'}</button>` : ''}`;
-  $('#detail-view').innerHTML = `<button class="back" id="back">← Back to issues</button><div class="detail-top"><div><p class="eyebrow">${esc(issue.level.toUpperCase())} · ${esc(issue.status.toUpperCase())}</p><h2>${esc(issue.title)}</h2><span class="issue-meta">${esc(issue.culprit)}</span></div><div class="detail-actions">${actions}</div></div><div class="tags"><span class="tag">${issue.event_count} events</span><span class="tag">${issue.affected_users} users</span><span class="tag">Release ${esc(issue.last_release || '—')}</span><span class="tag">${esc(issue.environment)}</span><span class="tag">First seen ${time(issue.first_seen)}</span></div><div class="detail-grid"><section class="card"><h3>Stack trace · oldest call to throw site</h3><div class="stack">${frames.length ? frames.map((frame) => `<div class="frame ${frame.in_app !== false ? 'app' : ''}">${esc(frame.function || '<anonymous>')}<br><span>${esc(frame.filename || frame.abs_path)}:${frame.lineno || '?'}:${frame.colno || '?'}</span>${frame.context_line ? `<pre>${esc(frame.context_line)}</pre>` : ''}</div>`).join('') : `<pre>${esc(exception?.rawStack || event?.message || 'No stack trace')}</pre>`}</div></section><section class="card"><h3>Latest event</h3><dl class="kv"><dt>Event ID</dt><dd>${esc(event?.event_id)}</dd><dt>Time</dt><dd>${esc(event?.timestamp)}</dd><dt>Route</dt><dd>${esc(event?.transaction || event?.contexts?.page?.path || '—')}</dd><dt>Session</dt><dd>${esc(event?.session_id || '—')}</dd><dt>Trace</dt><dd>${esc(event?.trace_id || '—')}</dd><dt>Platform</dt><dd>${esc(event?.platform)}</dd></dl></section></div><section class="card ai-panel"><h3>User and system activity before the error</h3>${event?.breadcrumbs?.length ? event.breadcrumbs.map((crumb) => `<div class="crumb"><time>${new Date(crumb.timestamp).toLocaleTimeString('en-US', { hour12: false })}</time><div>${esc(crumb.message)}<small>${esc(crumb.category)} ${crumb.data ? esc(JSON.stringify(crumb.data)) : ''}</small></div></div>`).join('') : '<div class="empty">This event has no breadcrumbs</div>'}</section><section class="card ai-panel"><h3>Device, request, and custom context</h3><pre>${esc(JSON.stringify({ request: event?.request, user: event?.user, contexts: event?.contexts, tags: event?.tags, extra: event?.extra }, null, 2))}</pre></section><section class="card ai-panel" id="agent-runs"></section>`;
+  const issue = state.issue; const event = state.events[state.eventIndex]; const exception = event?.exception?.values.at(-1); const frames = exception?.stacktrace?.frames || [];
+  const actions = `${assigneeControl(issue)}<button class="secondary" id="copy-ai" ${event ? '' : 'disabled'}>Copy AI reproduction log</button>${can('agent:run') ? '<button class="secondary" id="agent-run">Agent fix PR</button>' : ''}${statusControls(issue)}`;
+  const position = state.events.length ? `Event ${state.eventIndex + 1} of ${state.events.length}${state.moreEvents ? '+' : ''}` : 'No stored events';
+  $('#detail-view').innerHTML = `<button class="back" id="back">← Back to issues</button><div class="detail-top"><div><p class="eyebrow">${esc(issue.level.toUpperCase())} · ${esc(statusText(issue).toUpperCase())}</p><h2>${esc(issue.title)}</h2><span class="issue-meta">${esc(issue.culprit)}</span></div><div class="detail-actions">${actions}</div></div><div class="tags"><span class="tag">${issue.event_count.toLocaleString()} events</span><span class="tag">${issue.affected_users.toLocaleString()} users</span><span class="tag">Release ${esc(issue.last_release || '—')}</span><span class="tag">${esc(issue.environment)}</span><span class="tag">First seen ${time(issue.first_seen)}</span>${issue.first_release ? `<span class="tag">First release ${esc(issue.first_release)}</span>` : ''}</div>
+  <section class="card trend" id="issue-trend"></section>
+  <div class="detail-grid"><section class="card"><h3>Stack trace · oldest call to throw site</h3><div class="stack">${frames.length ? frames.map((frame) => `<div class="frame ${frame.in_app !== false ? 'app' : ''}">${esc(frame.function || '<anonymous>')}<br><span>${esc(frame.filename || frame.abs_path)}:${frame.lineno || '?'}:${frame.colno || '?'}</span>${frame.context_line ? `<pre>${esc(frame.context_line)}</pre>` : ''}</div>`).join('') : `<pre>${esc(exception?.rawStack || event?.message || 'No stack trace')}</pre>`}</div></section>
+  <div class="side-stack"><section class="card"><div class="event-nav"><h3>${position}</h3><div class="row-actions"><button class="secondary" id="newer-event" aria-label="Newer event" ${state.eventIndex > 0 ? '' : 'disabled'}>Newer</button><button class="secondary" id="older-event" aria-label="Older event" ${state.eventIndex < state.events.length - 1 || state.moreEvents ? '' : 'disabled'}>Older</button></div></div><dl class="kv"><dt>Event ID</dt><dd>${esc(event?.event_id || '—')}</dd><dt>Time</dt><dd>${esc(event?.timestamp || '—')}</dd><dt>Release</dt><dd>${esc(event?.release || '—')}</dd><dt>Route</dt><dd>${esc(event?.transaction || event?.contexts?.page?.path || '—')}</dd><dt>Browser</dt><dd>${esc([event?.contexts?.browser?.name, event?.contexts?.browser?.version].filter(Boolean).join(' ') || '—')}</dd><dt>Session</dt><dd>${esc(event?.session_id || '—')}</dd><dt>Trace</dt><dd>${esc(event?.trace_id || '—')}</dd><dt>Platform</dt><dd>${esc(event?.platform || '—')}</dd></dl></section>${tagsCard()}</div></div>
+  <section class="card ai-panel"><h3>User and system activity before the error</h3>${event?.breadcrumbs?.length ? event.breadcrumbs.map((crumb) => `<div class="crumb"><time>${new Date(crumb.timestamp).toLocaleTimeString('en-US', { hour12: false })}</time><div>${esc(crumb.message)}<small>${esc(crumb.category)} ${crumb.data ? esc(JSON.stringify(crumb.data)) : ''}</small></div></div>`).join('') : '<div class="empty">This event has no breadcrumbs</div>'}</section><section class="card ai-panel"><h3>Device, request, and custom context</h3><pre>${esc(JSON.stringify({ request: event?.request, user: event?.user, contexts: event?.contexts, tags: event?.tags, extra: event?.extra }, null, 2))}</pre></section><section class="card ai-panel" id="agent-runs"></section>`;
+  renderTrend(state.issueSeries, $('#issue-trend'), 'This issue · events per hour, last 7 days');
+  // Bar widths go through the CSSOM because the CSP forbids inline style attributes.
+  $('#detail-view').querySelectorAll('.facet-value').forEach((button) => { button.querySelector('.facet-bar').style.width = `${Math.min(100, Number(button.dataset.share))}%`; });
   $('#back').onclick = refresh;
-  if ($('#toggle-status')) $('#toggle-status').onclick = toggleStatus;
   $('#copy-ai').onclick = copyAi;
   if ($('#agent-run')) $('#agent-run').onclick = startAgent;
+  if ($('#status-action')) $('#status-action').onchange = (change) => chooseStatus(change.target.value);
+  if ($('#reopen')) $('#reopen').onclick = () => updateIssue({ status: 'unresolved' }, 'Reopened');
+  if ($('#assignee')) $('#assignee').onchange = (change) => updateIssue({ assignee: change.target.value || null }, change.target.value ? `Assigned to ${assigneeName(change.target.value)}` : 'Unassigned');
+  $('#newer-event').onclick = () => { state.eventIndex--; renderDetail(); };
+  $('#older-event').onclick = olderEvent;
+  $('#detail-view').querySelectorAll('[data-search]').forEach((button) => { button.onclick = () => searchFor(button.dataset.search); });
   loadAgentRuns();
 }
 
-async function toggleStatus() {
-  const status = state.issue.status === 'resolved' ? 'unresolved' : 'resolved';
-  try { await send(`${projectPath()}/issues/${state.issue.id}`, 'PATCH', { status }); } catch (error) { return toast(error.message); }
-  state.issue.status = status; renderDetail(); toast(status === 'resolved' ? 'Resolved. It reopens automatically if the error occurs again.' : 'Reopened');
+async function olderEvent() {
+  if (state.eventIndex === state.events.length - 1) {
+    try {
+      const data = await json(`${issuePath()}/events?limit=20&before=${encodeURIComponent(state.events.at(-1).timestamp)}`);
+      state.events.push(...data.events);
+      state.moreEvents = data.events.length === 20;
+      if (!data.events.length) { toast('No older stored events'); renderDetail(); return; }
+    } catch (error) { toast(error.message); return; }
+  }
+  state.eventIndex++;
+  renderDetail();
+}
+
+function searchFor(term) {
+  state.query = term;
+  $('#search').value = term;
+  refresh().catch((error) => toast(error.message));
+}
+
+const STATUS_CHOICES = {
+  resolve: [{ status: 'resolved' }, 'Resolved. Any new event reopens it.'],
+  'resolve-next': [{ status: 'resolved', resolveIn: 'next_release' }, 'Resolved in the next release. Events from the current release are counted without reopening it.'],
+  ignore: [{ status: 'ignored' }, 'Ignored. New events are counted without reopening it.'],
+  'ignore-60': [{ status: 'ignored', ignoreUntil: { minutes: 60 } }, 'Ignored for 1 hour'],
+  'ignore-1440': [{ status: 'ignored', ignoreUntil: { minutes: 1440 } }, 'Ignored for 24 hours'],
+  'ignore-10080': [{ status: 'ignored', ignoreUntil: { minutes: 10080 } }, 'Ignored for 7 days'],
+  'ignore-events': [{ status: 'ignored', ignoreUntil: { events: 100 } }, 'Ignored until 100 more events'],
+  'ignore-users': [{ status: 'ignored', ignoreUntil: { users: 10 } }, 'Ignored until 10 more users are affected'],
+};
+async function chooseStatus(choice) {
+  if (choice === 'resolve-release') {
+    const values = await ask({ title: 'Resolve in a release', text: 'Events from this release or a newer one reopen the issue. Events from older releases are counted without reopening it.', fields: [{ name: 'release', label: 'Release, for example web@1.5.0' }], submit: 'Resolve' });
+    if (!values) return renderDetail();
+    return updateIssue({ status: 'resolved', resolveIn: { release: values.release } }, `Resolved in ${values.release}`);
+  }
+  if (STATUS_CHOICES[choice]) return updateIssue(...STATUS_CHOICES[choice]);
+}
+async function updateIssue(body, message) {
+  try { state.issue = (await send(issuePath(), 'PATCH', body)).issue; toast(message); }
+  catch (error) { toast(error.message); }
+  renderDetail();
 }
 async function copyAi() {
-  const response = await api(`${projectPath()}/issues/${state.issue.id}/events/${state.events[0].event_id}/ai`);
+  const response = await api(`${issuePath()}/events/${state.events[state.eventIndex].event_id}/ai`);
   await navigator.clipboard.writeText(await response.text()); toast('AI reproduction log copied');
 }
 async function startAgent() {
@@ -542,6 +637,7 @@ document.querySelectorAll('.nav').forEach((button) => { button.onclick = () => {
 $('#project-select').onchange = (event) => { state.project = state.projects.find((project) => project.id === event.target.value); refresh(); };
 $('#issue-list').onclick = (event) => { const row = event.target.closest('[data-issue]'); if (row) openIssue(row.dataset.issue); };
 $('#status-filters').onclick = (event) => { if (!event.target.dataset.status) return; state.status = event.target.dataset.status; document.querySelectorAll('#status-filters button').forEach((button) => button.classList.toggle('active', button === event.target)); refresh(); };
+$('#sort').onchange = (event) => { state.sort = event.target.value; refresh(); };
 let searchTimer; $('#search').oninput = (event) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.query = event.target.value; refresh(); }, 250); };
 $('#new-project').onclick = () => $('#project-dialog').showModal();
 $('#close-dialog').onclick = $('#cancel-project').onclick = () => $('#project-dialog').close();

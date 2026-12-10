@@ -101,7 +101,7 @@
         <div id="issues-view">
           <div class="metrics" id="metrics"></div>
           <section class="card trend" id="trend"></section>
-          <div class="toolbar"><div class="filters" id="status-filters"><button class="active" data-status="unresolved">Unresolved</button><button data-status="resolved">Resolved</button><button data-status="all">All</button></div><input id="search" type="search" placeholder="Search errors, functions, or files…"></div>
+          <div class="toolbar"><div class="filters" id="status-filters"><button class="active" data-status="unresolved">Unresolved</button><button data-status="resolved">Resolved</button><button data-status="ignored">Ignored</button><button data-status="all">All</button></div><div class="toolbar-right"><select id="sort" aria-label="Sort issues"><option value="last_seen">Last seen</option><option value="first_seen">Newest</option><option value="events">Most events</option><option value="users">Most users</option></select><input id="search" type="search" aria-label="Search issues" placeholder="Search, e.g. browser.name:Safari events:>100" title="Words match the title and culprit. Filters: is:unresolved|resolved|ignored|assigned|unassigned, assigned:me, level:error, env:production, release:1.4, events:>100, users:>10, age:-24h, lastSeen:+7d, and any tag such as browser.name:Safari, os:&quot;iOS 17&quot;, url:*checkout*. Prefix ! to negate."></div></div>
           <div class="issue-table"><div class="issue-head"><span>ISSUE</span><span>EVENTS</span><span>USERS</span><span>LAST SEEN</span></div><div id="issue-list"><div class="empty">Loading…</div></div></div>
         </div>
         <div id="detail-view" hidden></div>

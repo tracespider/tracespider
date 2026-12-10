@@ -39,6 +39,9 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Issue search syntax: `is:`, `level:`, `environment:`, `release:`, `first-release:`, `events:>N`, `users:>N`, `age:-24h`, `lastSeen:+7d`, and any tag as `key:value`, with `!` negation, `*` wildcards, and quoted values. Issues can also be sorted by last seen, first seen, events, or users.
 - Every event is tagged with its browser, OS, device type, URL route, transaction, release, environment, level, handled state, runtime, server, and custom tags. `GET .../issues/:issueId/tags` returns the most common values of each tag, and `GET .../issues/:issueId/stats` returns the issue's events per hour.
 - MCP: `list_unresolved_issues` accepts a search `query` and `sort`, and the new `get_issue_tags` tool returns an issue's tag breakdown.
+- Issues can be assigned to an account, resolved in the next release or in a named release, and ignored until a time passes, more events arrive, or more users are affected. Search adds `assigned:me`, `assigned:<email>`, `is:assigned`, and `is:unassigned`.
+- `GET .../issues/:issueId/events` pages back through an issue's stored events, and `GET /api/v1/assignees` lists the accounts issues can be assigned to.
+- The issue page shows the issue's events per hour, its most common tag values (click one to search for it), assignment and resolve options, and Newer/Older buttons to step through stored events. The issue list adds an Ignored filter and sorting.
 
 ### Changed
 
@@ -65,6 +68,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - When events cannot be stored, ingest answers `503` with `Retry-After` so SDKs retry, instead of `202` with the events listed as rejected.
 - The agent command examples pass `--permission-mode acceptEdits` so Claude Code can edit files when run non-interactively.
 - The server parses user agents: `contexts.browser.name` becomes the browser name (such as `Chrome`) with its `version`, the original string moves to `contexts.browser.user_agent`, and the OS is filled in when the SDK didn't send one. For server-side events, the client's system goes to `contexts.client_os`.
+- Events that arrive late, such as from offline clients or retries, are counted without replacing the issue's title, release, or latest event.
 - Free-text issue search matches each word separately, and `%` and `_` are no longer treated as wildcards.
 - Busy issues store a sample of their events instead of every one: the first 100 per hour in full, then a shrinking random share. Counts, charts, affected users, and alerts still include every event. On a laptop, ingest for a single hot issue rose from about 13,000 to about 20,000 events per second.
 

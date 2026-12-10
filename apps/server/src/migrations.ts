@@ -94,6 +94,20 @@ const migrations: Migration[] = [
       'CREATE INDEX IF NOT EXISTS issue_tags_seen ON issue_tags(project_id,last_seen)',
     ],
   },
+  {
+    id: 7,
+    name: 'issue_workflow',
+    // Assignment, resolving in a release, and ignoring until a condition is reached.
+    statements: [
+      'ALTER TABLE issues ADD COLUMN assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL',
+      'ALTER TABLE issues ADD COLUMN resolved_mode TEXT',
+      'ALTER TABLE issues ADD COLUMN resolved_release TEXT',
+      'ALTER TABLE issues ADD COLUMN ignore_until TEXT',
+      'ALTER TABLE issues ADD COLUMN ignore_event_count INTEGER',
+      'ALTER TABLE issues ADD COLUMN ignore_affected_users INTEGER',
+      'CREATE INDEX IF NOT EXISTS issues_project_assignee ON issues(project_id,assignee_id)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

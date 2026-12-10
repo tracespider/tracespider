@@ -138,7 +138,9 @@ export class Store {
       const tagCounts = new Map<string, TagCount>();
       // A fixed order keeps concurrent Postgres transactions from locking the same issues in opposite orders.
       for (const [fingerprint, group] of [...groups].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-        let existing = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+        // Postgres: lock the issue row now, so the reopen decision below sees the status that the update will change.
+        const lock = this.db.kind === 'postgres' ? ' FOR UPDATE' : '';
+        let existing = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint=?${lock}`, [projectId, fingerprint]);
         if (!existing[0]) {
           // Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint.
           const legacy = legacyFingerprintEvent(group[0].event);
@@ -147,7 +149,6 @@ export class Store {
         let previous = existing[0] ? issueFrom(existing[0]) : null;
         let issueId = previous?.id ?? uuidV7();
         let isNew = !previous;
-        let isRegression = previous?.status === 'resolved';
         const latest = group.reduce((a, b) => a.event.timestamp > b.event.timestamp ? a : b).event;
         const earliest = group.reduce((a, b) => a.event.timestamp < b.event.timestamp ? a : b).event;
         if (!previous) {
@@ -156,11 +157,10 @@ export class Store {
             latest.event_id, latest.release ?? null, latest.release ?? null, latest.environment,
           ]);
           if (!inserted[0]) {
-            const concurrent = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+            const concurrent = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE project_id=? AND fingerprint=?${lock}`, [projectId, fingerprint]);
             previous = issueFrom(concurrent[0]);
             issueId = previous.id;
             isNew = false;
-            isRegression = previous.status === 'resolved';
           }
         }
         for (const release of new Set(group.map(({ event }) => event.release).filter(Boolean))) {
@@ -176,11 +176,19 @@ export class Store {
           const inserted = await this.db.query<{ issue_id: string }>('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id', [issueId, userHash]);
           if (inserted.length) newUsers++;
         }
-        const keep = await this.sampleEvents(projectId, issueId, group.map(({ event }) => event), isNew || isRegression);
+        const groupEvents = group.map(({ event }) => event);
+        const reopenAt = previous ? await this.reopeningEvent(projectId, previous, groupEvents, newUsers, receivedAt) : -1;
+        const keep = await this.sampleEvents(projectId, issueId, groupEvents, isNew ? 0 : reopenAt);
         const latestStored = group.filter((_, position) => keep[position]).reduce<TraceSpiderEvent | undefined>((a, { event }) => !a || event.timestamp > a.timestamp ? event : a, undefined);
-        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=COALESCE(?,last_event_id),last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=? RETURNING *`, [
-          issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp,
-          group.length, newUsers, latestStored?.event_id ?? null, latest.release ?? null, latest.environment, issueId,
+        const reopen = reopenAt >= 0 ? `,status='unresolved',${CLEARED_STATE}` : '';
+        // Late batches (offline clients, retries) are counted, but don't replace the title, release, or latest event with
+        // older ones. The issue row is locked (Postgres) or the database is (SQLite), so `previous` is current.
+        const isLatest = !previous || latest.timestamp >= previous.last_seen;
+        const latestFields = isLatest ? 'title=?,culprit=?,level=?,environment=?,last_release=COALESCE(?,last_release),' : '';
+        const latestParams = isLatest ? [issueTitle(latest), culprit(latest), latest.level, latest.environment, latest.release ?? null] : [];
+        const lastEventId = latestStored && (isNew || !previous || latestStored.timestamp >= previous.last_seen) ? latestStored.event_id : null;
+        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET ${latestFields}last_event_id=COALESCE(?,last_event_id),first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?${reopen} WHERE id=? RETURNING *`, [
+          ...latestParams, lastEventId, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp, group.length, newUsers, issueId,
         ]);
         const issue = issueFrom(updatedRows[0]);
         let countBefore = issue.event_count - group.length;
@@ -196,9 +204,7 @@ export class Store {
           }
           const bucket = event.timestamp.slice(0, 13);
           hourly.set(bucket, (hourly.get(bucket) ?? 0) + 1);
-          results[index] = { eventId: event.event_id, issueId, isNew, isRegression, issue, countBefore, receivedAt, stored: keep[position] };
-          isNew = false;
-          isRegression = false;
+          results[index] = { eventId: event.event_id, issueId, isNew: isNew && position === 0, isRegression: position === reopenAt, issue, countBefore, receivedAt, stored: keep[position] };
           countBefore = issue.event_count;
         }
         for (const [bucket, count] of hourly) {
@@ -216,13 +222,62 @@ export class Store {
     return rows[0] ? issueFrom(rows[0]) : null;
   }
 
-  async updateIssueStatus(projectId: string, id: string, status: Issue['status']): Promise<Issue | null> {
-    await this.db.query('UPDATE issues SET status=? WHERE project_id=? AND id=?', [status, projectId, id]);
-    return this.getIssue(projectId, id);
+  updateIssueStatus(projectId: string, id: string, status: Issue['status']): Promise<Issue | null> {
+    return this.updateIssue(projectId, id, { status });
+  }
+
+  /**
+   * Changes the status and assignee. A status change replaces the release resolution and ignore conditions with
+   * the given ones, or clears them.
+   */
+  async updateIssue(projectId: string, id: string, change: IssueChange): Promise<Issue | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (change.status) {
+      sets.push('status=?', 'resolved_mode=?', 'resolved_release=?', 'ignore_until=?', 'ignore_event_count=?', 'ignore_affected_users=?');
+      const resolved = change.status === 'resolved' ? change.resolvedIn : undefined;
+      const ignored = change.status === 'ignored' ? change.ignoreUntil : undefined;
+      params.push(change.status, resolved?.mode ?? null, resolved?.release ?? null, ignored?.time ?? null, ignored?.event_count ?? null, ignored?.affected_users ?? null);
+    }
+    if (change.assigneeId !== undefined) { sets.push('assignee_id=?'); params.push(change.assigneeId); }
+    if (!sets.length) return this.getIssue(projectId, id);
+    const rows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET ${sets.join(',')} WHERE project_id=? AND id=? RETURNING *`, [...params, projectId, id]);
+    return rows[0] ? issueFrom(rows[0]) : null;
+  }
+
+  /**
+   * Position of the event that reopens a resolved or ignored issue, or -1. Plain resolutions reopen on any event;
+   * release resolutions only on events from that release or newer (or newer than it, for "next release"), ordered
+   * by when each release was first seen; events without a release always reopen. Ignored issues reopen when an
+   * ignore condition is reached.
+   */
+  private async reopeningEvent(projectId: string, issue: Issue, events: TraceSpiderEvent[], newUsers: number, now: string): Promise<number> {
+    if (issue.status === 'ignored') {
+      const until = issue.ignore_until;
+      if (!until) return -1;
+      const positions: number[] = [];
+      if (until.time && now >= until.time) positions.push(0);
+      if (until.affected_users !== undefined && issue.affected_users + newUsers >= until.affected_users) positions.push(0);
+      if (until.event_count !== undefined && issue.event_count + events.length >= until.event_count) positions.push(Math.max(0, until.event_count - issue.event_count - 1));
+      return positions.length ? Math.min(...positions) : -1;
+    }
+    if (issue.status !== 'resolved') return -1;
+    if (!issue.resolved_in) return 0;
+    const { mode, release } = issue.resolved_in;
+    const names = [...new Set([release, ...events.map((event) => event.release).filter((name): name is string => Boolean(name))])];
+    const rows = await this.db.query<{ name: string; first_seen: string }>(`SELECT name,first_seen FROM releases WHERE project_id=? AND name IN (${names.map(() => '?').join(',')})`, [projectId, ...names]);
+    const firstSeen = new Map(rows.map((row) => [row.name, row.first_seen]));
+    const base = firstSeen.get(release);
+    return events.findIndex((event) => {
+      if (!event.release) return true;
+      const seen = firstSeen.get(event.release);
+      if (mode === 'release') return event.release === release || (base !== undefined && seen !== undefined && seen >= base);
+      return event.release !== release && (base === undefined || (seen !== undefined && seen >= base));
+    });
   }
 
   /** Lists issues matching the filters; `filters.query` uses the search syntax of parseIssueQuery. Throws SearchError for invalid searches. */
-  async listIssues(projectId: string, filters: IssueFilters = {}): Promise<Issue[]> {
+  async listIssues(projectId: string, filters: IssueFilters = {}, viewer: { userId?: string } = {}): Promise<Issue[]> {
     const parsed = parseIssueQuery(filters.query ?? '');
     const where = ['project_id=?'];
     const params: unknown[] = [projectId];
@@ -239,6 +294,13 @@ export class Store {
       if (condition.kind === 'column') { where.push(`${condition.negate ? 'NOT ' : ''}COALESCE(${condition.column},'')=?`); params.push(condition.value); }
       else if (condition.kind === 'number') { where.push(`${condition.column}${condition.op}?`); params.push(condition.value); }
       else if (condition.kind === 'time') { where.push(`${condition.column}${condition.op}?`); params.push(condition.value); }
+      else if (condition.kind === 'assignee') {
+        const not = condition.negate ? 'NOT ' : '';
+        if (condition.value === 'none') where.push(`assignee_id IS ${condition.negate ? 'NOT ' : ''}NULL`);
+        else if (condition.value === 'any') where.push(`assignee_id IS ${condition.negate ? '' : 'NOT '}NULL`);
+        else if (condition.value === 'me') { where.push(viewer.userId ? `${not}COALESCE(assignee_id,'')=?` : '1=0'); if (viewer.userId) params.push(viewer.userId); }
+        else { where.push(`${not}COALESCE(assignee_id,'') IN (SELECT id FROM users WHERE email=?)`); params.push(condition.value.toLowerCase()); }
+      }
       else {
         const wildcard = condition.value.includes('*');
         where.push(`${condition.negate ? 'NOT ' : ''}EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=issues.id AND t.tag_key=? AND t.tag_value ${wildcard ? `LIKE ? ESCAPE '\\'` : '=?'})`);
@@ -284,8 +346,11 @@ export class Store {
     }
   }
 
-  async listEvents(projectId: string, issueId: string, limit = 20): Promise<StoredEvent[]> {
-    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, Math.min(limit, 128)]);
+  /** Stored events of an issue, newest first; `before` (an ISO time) pages back. */
+  async listEvents(projectId: string, issueId: string, limit = 20, before?: string): Promise<StoredEvent[]> {
+    const rows = before
+      ? await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? AND timestamp<? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, new Date(before).toISOString(), Math.max(1, Math.min(limit, 128))])
+      : await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, Math.max(1, Math.min(limit, 128))]);
     return rows.map(eventFrom);
   }
 
@@ -366,8 +431,8 @@ export class Store {
     await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error='Worker stopped or timed out before completion.' WHERE status='running' AND started_at<?`, [new Date().toISOString(), before]);
   }
 
-  /** Decides which events of one issue batch are stored in full. The first event of a new or regressed issue always is. */
-  private async sampleEvents(projectId: string, issueId: string, events: TraceSpiderEvent[], keepFirst: boolean): Promise<boolean[]> {
+  /** Decides which events of one issue batch are stored in full. The event at `forced` (one that creates or reopens the issue) always is. */
+  private async sampleEvents(projectId: string, issueId: string, events: TraceSpiderEvent[], forced: number): Promise<boolean[]> {
     const limit = this.eventsPerIssueHour;
     if (!(limit > 0)) return events.map(() => true);
     const buckets = [...new Set(events.map((event) => event.timestamp.slice(0, 13)))];
@@ -378,7 +443,7 @@ export class Store {
       const bucket = event.timestamp.slice(0, 13);
       const k = (seen.get(bucket) ?? 0) + 1;
       seen.set(bucket, k);
-      return (keepFirst && position === 0) || k <= limit || Math.random() < limit / k;
+      return position === forced || k <= limit || Math.random() < limit / k;
     });
   }
 
@@ -415,6 +480,18 @@ export class Store {
   }
 }
 
+export interface IssueChange {
+  status?: Issue['status'];
+  /** Only applies with `status: 'resolved'`. */
+  resolvedIn?: Issue['resolved_in'];
+  /** Only applies with `status: 'ignored'`; absolute thresholds. */
+  ignoreUntil?: Issue['ignore_until'];
+  /** null unassigns. */
+  assigneeId?: string | null;
+}
+/** Resets release resolutions and ignore conditions when an issue reopens. */
+const CLEARED_STATE = 'resolved_mode=NULL,resolved_release=NULL,ignore_until=NULL,ignore_event_count=NULL,ignore_affected_users=NULL';
+
 interface TagCount { issueId: string; key: string; value: string; count: number; first: string; last: string; sortKey: string }
 
 function collectTags(counts: Map<string, TagCount>, issueId: string, events: TraceSpiderEvent[]): void {
@@ -443,12 +520,21 @@ function projectFrom(row: Record<string, unknown>): Project {
   return { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };
 }
 function issueFrom(row: Record<string, unknown>): Issue {
-  return {
+  const issue: Issue = {
     id: text(row.id), project_id: text(row.project_id), fingerprint: text(row.fingerprint), title: text(row.title), culprit: text(row.culprit),
     level: row.level as Issue['level'], status: row.status as Issue['status'], first_seen: text(row.first_seen), last_seen: text(row.last_seen),
     event_count: Number(row.event_count), affected_users: Number(row.affected_users), last_event_id: text(row.last_event_id),
     first_release: optional(row.first_release), last_release: optional(row.last_release), environment: optional(row.environment),
+    assignee_id: optional(row.assignee_id),
   };
+  if (row.resolved_mode != null && row.resolved_release != null) issue.resolved_in = { mode: row.resolved_mode as 'release' | 'next_release', release: text(row.resolved_release) };
+  if (row.ignore_until != null || row.ignore_event_count != null || row.ignore_affected_users != null) {
+    issue.ignore_until = {};
+    if (row.ignore_until != null) issue.ignore_until.time = text(row.ignore_until);
+    if (row.ignore_event_count != null) issue.ignore_until.event_count = Number(row.ignore_event_count);
+    if (row.ignore_affected_users != null) issue.ignore_until.affected_users = Number(row.ignore_affected_users);
+  }
+  return issue;
 }
 function eventFrom(row: Record<string, unknown>): StoredEvent {
   return { ...JSON.parse(text(row.raw_json)), project_id: text(row.project_id), issue_id: text(row.issue_id), received_at: text(row.received_at) };

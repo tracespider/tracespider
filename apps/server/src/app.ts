@@ -22,6 +22,7 @@ import { SearchError } from './search.js';
 import { parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
 import { createStore, type IngestResult, type Store } from './storage.js';
+import type { IssueChange } from './store.js';
 import { enrichEvent } from './tags.js';
 import { parseEvent } from './validation.js';
 
@@ -325,7 +326,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const query = request.query as { status?: Issue['status'] | 'all'; query?: string; release?: string; environment?: string; sort?: IssueSort; limit?: string; offset?: string };
     if (query.sort && !ISSUE_SORTS.includes(query.sort)) return reply.code(400).send({ error: `sort must be one of ${ISSUE_SORTS.join(', ')}` });
     try {
-      return { issues: await store.listIssues(current.id, { ...query, limit: Number(query.limit ?? 50), offset: Number(query.offset ?? 0) }) };
+      return { issues: await store.listIssues(current.id, { ...query, limit: Number(query.limit ?? 50), offset: Number(query.offset ?? 0) }, { userId: request.principal!.user?.id }) };
     } catch (error) {
       if (error instanceof SearchError) return reply.code(400).send({ error: error.message, code: 'invalid_search' });
       throw error;
@@ -351,16 +352,75 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!await store.getIssue(current.id, issueId)) return reply.code(404).send({ error: 'Issue not found' });
     return { series: await store.issueSeries(current.id, issueId, new Date(Date.now() - hours * 3600_000).toISOString()) };
   });
+  app.get('/api/v1/projects/:projectId/issues/:issueId/events', { preHandler: auth.require('issue:read') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const { issueId } = request.params as { issueId: string };
+    const query = request.query as { before?: string; limit?: string };
+    if (query.before && Number.isNaN(Date.parse(query.before))) return reply.code(400).send({ error: 'before must be an ISO timestamp' });
+    if (!await store.getIssue(current.id, issueId)) return reply.code(404).send({ error: 'Issue not found' });
+    return { events: await store.listEvents(current.id, issueId, Number(query.limit) || 20, query.before) };
+  });
+  // Active accounts that issues can be assigned to.
+  app.get('/api/v1/assignees', { preHandler: auth.require('issue:read') }, async () => ({
+    assignees: (await authStore.listUsers()).filter((user) => !user.disabled_at).map((user) => ({ id: user.id, name: user.name, email: user.email })),
+  }));
   app.patch('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.params as { issueId: string };
-    const { status } = request.body as { status?: Issue['status'] };
-    if (!status || !['unresolved', 'resolved', 'ignored'].includes(status)) return reply.code(400).send({ error: 'Invalid status' });
-    const issue = await store.updateIssueStatus(current.id, issueId, status);
+    const body = (request.body ?? {}) as { status?: unknown; assignee?: unknown; resolveIn?: unknown; ignoreUntil?: unknown };
+    const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
-    await auth.audit(request, 'issue.status_changed', issue.id, { projectId: current.id, status });
-    return { issue };
+    const change = await issueChange(issue, body);
+    if ('error' in change) return reply.code(400).send({ error: change.error });
+    const updated = await store.updateIssue(current.id, issueId, change);
+    if (!updated) return reply.code(404).send({ error: 'Issue not found' });
+    if (change.status) await auth.audit(request, 'issue.status_changed', issue.id, { projectId: current.id, status: change.status, resolvedIn: change.resolvedIn, ignoreUntil: change.ignoreUntil });
+    if (change.assigneeId !== undefined) await auth.audit(request, 'issue.assigned', issue.id, { projectId: current.id, assigneeId: change.assigneeId });
+    return { issue: updated };
   });
+
+  /** Validates a PATCH body and turns relative ignore conditions ("100 more events") into absolute thresholds. */
+  const issueChange = async (issue: Issue, body: { status?: unknown; assignee?: unknown; resolveIn?: unknown; ignoreUntil?: unknown }): Promise<IssueChange | { error: string }> => {
+    const change: IssueChange = {};
+    if (body.status !== undefined) {
+      if (typeof body.status !== 'string' || !['unresolved', 'resolved', 'ignored'].includes(body.status)) return { error: 'status must be unresolved, resolved, or ignored' };
+      change.status = body.status as Issue['status'];
+    }
+    if (body.resolveIn !== undefined && body.resolveIn !== null) {
+      if (change.status !== 'resolved') return { error: 'resolveIn requires status "resolved"' };
+      if (body.resolveIn === 'next_release') {
+        if (!issue.last_release) return { error: 'This issue has no release yet. Resolve it without a release, or name the release that fixes it.' };
+        change.resolvedIn = { mode: 'next_release', release: issue.last_release };
+      } else {
+        const release = (body.resolveIn as { release?: unknown }).release;
+        if (typeof release !== 'string' || !release.trim() || release.length > 256) return { error: 'resolveIn must be "next_release" or {"release": "<name>"}' };
+        change.resolvedIn = { mode: 'release', release: release.trim() };
+      }
+    }
+    if (body.ignoreUntil !== undefined && body.ignoreUntil !== null) {
+      if (change.status !== 'ignored') return { error: 'ignoreUntil requires status "ignored"' };
+      const { minutes, events, users } = body.ignoreUntil as { minutes?: unknown; events?: unknown; users?: unknown };
+      const count = (value: unknown, max: number) => value === undefined || (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= max);
+      if (!count(minutes, 525_600) || !count(events, 1e9) || !count(users, 1e9) || (minutes === undefined && events === undefined && users === undefined)) {
+        return { error: 'ignoreUntil takes at least one of minutes (up to 525600), events, and users, each a whole number of 1 or more' };
+      }
+      change.ignoreUntil = {
+        time: minutes === undefined ? undefined : new Date(Date.now() + (minutes as number) * 60_000).toISOString(),
+        event_count: events === undefined ? undefined : issue.event_count + (events as number),
+        affected_users: users === undefined ? undefined : issue.affected_users + (users as number),
+      };
+    }
+    if (body.assignee !== undefined) {
+      if (body.assignee === null) change.assigneeId = null;
+      else {
+        const user = typeof body.assignee === 'string' ? await authStore.getUser(body.assignee) : null;
+        if (!user || user.disabled_at) return { error: 'assignee must be the ID of an active account, or null' };
+        change.assigneeId = user.id;
+      }
+    }
+    if (!change.status && change.assigneeId === undefined) return { error: 'Provide status, assignee, or both' };
+    return change;
+  };
   app.get('/api/v1/projects/:projectId/issues/:issueId/events/:eventId/ai', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId, eventId } = request.params as { issueId: string; eventId: string };

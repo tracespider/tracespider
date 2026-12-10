@@ -121,6 +121,16 @@ export interface Issue {
   first_release?: string;
   last_release?: string;
   environment?: string;
+  /** User ID of the account the issue is assigned to. */
+  assignee_id?: string;
+  /**
+   * Set while the issue is resolved in a release. Events from `release` or newer reopen it (`release` mode), or only
+   * events from releases newer than `release` (`next_release` mode, where `release` is the latest release at the
+   * time it was resolved). Events from older releases are counted without reopening it.
+   */
+  resolved_in?: { mode: 'release' | 'next_release'; release: string };
+  /** Set while the issue is ignored with conditions; it reopens when the first one is reached. */
+  ignore_until?: { time?: string; event_count?: number; affected_users?: number };
 }
 
 export interface StoredEvent extends TraceSpiderEvent {
