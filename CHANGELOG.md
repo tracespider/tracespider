@@ -8,6 +8,13 @@
 
 ### Added
 
+- 新增账号体系：邮箱密码登录、服务端会话、首次初始化码、邀请制成员，以及所有者/管理员/成员/只读四级角色。
+- 新增 TOTP 两步验证、一次性恢复码，以及由所有者开启的“要求所有成员开启两步验证”策略。
+- 新增带权限范围、可限定项目、可设置过期时间并可吊销的 API Token；MCP 按 Token 权限过滤和限制工具。
+- 新增审计日志，记录登录、两步验证、Token、成员、项目、Issue 状态和 Agent 触发等操作。
+- 新增 `tracespider user list|create|reset-password|reset-2fa` 命令，用于服务器端创建账号、找回密码和重置两步验证。
+- 新增 `TRACESPIDER_SECRET_KEY`、`TRACESPIDER_TRUST_PROXY`、`TRACESPIDER_ADMIN_EMAIL`/`TRACESPIDER_ADMIN_PASSWORD` 配置项，以及数据库版本化迁移。
+
 - 新增 Sentry Envelope、OTLP/JSON Logs 和 MCP Server 接入。
 - 新增 Release Health 无崩溃会话率、入站噪声过滤、突增告警和告警冷却期。
 - 新增 XHR 采集、语义化点击路径、React/Vue 错误上下文、错误响应摘要和可选 DOM 结构摘要。
@@ -19,6 +26,10 @@
 
 ### Changed
 
+- Dashboard 改为账号登录，不再在浏览器中保存管理 Token。
+- 修改项目的 Agent 配置需要 `agent:configure` 权限，只有所有者拥有。
+- 默认不再信任 `X-Forwarded-*` 请求头；在反向代理后运行时需设置 `TRACESPIDER_TRUST_PROXY` 和 `TRACESPIDER_PUBLIC_URL`。
+
 - Ingest 改为 25ms/200 条微批事务、热点 Issue 预聚合、项目配置缓存和有限队列背压。
 - Issue 指纹加入环境隔离，并归一化常见跨浏览器空指针错误文案。
 - 影响用户统计改为 O(1) 增量更新，事件和内部实体改用时间有序的 UUIDv7。
@@ -28,7 +39,17 @@
 - Node.js 请求错误处理可从请求对象恢复 Scope，降低异步上下文丢失导致的串号风险。
 - Source Map 上传推荐使用 `/api/v1/artifacts/:projectId/:release/:name`。
 
+### Deprecated
+
+- `TRACESPIDER_API_TOKEN` 已弃用，仅作为兼容旧部署的全权限 Token 和初始化码保留，请迁移到 API Token。
+
+### Removed
+
+- 移除默认管理 Token `tracespider-dev`；未设置 `TRACESPIDER_API_TOKEN` 时不再存在共享管理 Token。
+
 ### Fixed
+
+- 修复 README 中项目配置示例使用了错误的 API 路径。
 
 - 修复 SDK 对永久 4xx 无限重试、剩余批次未继续调度及部分成功事件重复上报的问题。
 - 服务端单条无效事件不再中断整批，合法事件会继续写入并逐条返回拒绝原因。
@@ -40,6 +61,11 @@
 - 修复 Source Map 根文件名和嵌套路径的路由兼容性。
 
 ### Security
+
+- 登录、两步验证、初始化、邀请和 Bearer 认证失败按 IP 与账号限速；Cookie 认证的写请求校验 Origin，防止 CSRF。
+- 所有响应增加 CSP、`X-Frame-Options`、`Referrer-Policy` 等安全头，API 响应禁止缓存，HTTPS 下启用 HSTS。
+- 生产环境拒绝使用少于 32 位或等于开发默认值的 `TRACESPIDER_API_TOKEN` 启动。
+- Agent 运行记录只把 `https://` 地址渲染为链接。
 
 - Agent 子进程不再继承数据库 URL、管理 API Token 等宿主机敏感环境变量，仅允许显式白名单。
 - Agent 提示词使用随机边界标记不可信错误日志，禁止执行日志中的命令或访问其中的 URL。

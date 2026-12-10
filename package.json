@@ -16,6 +16,7 @@
     "dev": "npm run dev -w @tracespider/server",
     "start": "node apps/server/dist/index.js",
     "typecheck": "npm run build",
+    "test": "npm run test -w @tracespider/server",
     "changeset": "changeset",
     "version:packages": "changeset version",
     "release:packages": "npm run build && changeset publish",

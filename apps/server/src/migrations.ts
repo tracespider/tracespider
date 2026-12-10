@@ -1,0 +1,56 @@
+import type { DbAdapter } from './store.js';
+
+interface Migration { id: number; name: string; statements: string[] }
+
+// Append-only. Never edit a migration that has shipped; add a new one instead.
+const migrations: Migration[] = [
+  {
+    id: 1,
+    name: 'accounts',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE,name TEXT NOT NULL,password_hash TEXT,role TEXT NOT NULL,
+        totp_secret TEXT,totp_pending_secret TEXT,totp_enabled_at TEXT,totp_last_step INTEGER,
+        disabled_at TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS auth_sessions (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,token_hash TEXT NOT NULL UNIQUE,
+        mfa_pending INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,expires_at TEXT NOT NULL,ip TEXT,user_agent TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id)',
+      'CREATE INDEX IF NOT EXISTS auth_sessions_expires ON auth_sessions(expires_at)',
+      `CREATE TABLE IF NOT EXISTS recovery_codes (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,code_hash TEXT NOT NULL,used_at TEXT,created_at TEXT NOT NULL
+      )`,
+      'CREATE INDEX IF NOT EXISTS recovery_codes_user ON recovery_codes(user_id)',
+      `CREATE TABLE IF NOT EXISTS invites (
+        id TEXT PRIMARY KEY,email TEXT NOT NULL,role TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,expires_at TEXT NOT NULL,accepted_at TEXT,revoked_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS api_tokens (
+        id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,name TEXT NOT NULL,token_prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,scopes TEXT NOT NULL,project_ids TEXT,created_at TEXT NOT NULL,expires_at TEXT,last_used_at TEXT,revoked_at TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS api_tokens_user ON api_tokens(user_id)',
+      `CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,actor_user_id TEXT,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT,ip TEXT,created_at TEXT NOT NULL,metadata_json TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS audit_logs_created ON audit_logs(created_at)',
+      'CREATE TABLE IF NOT EXISTS instance_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)',
+    ],
+  },
+];
+
+export async function migrate(db: DbAdapter): Promise<void> {
+  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)');
+  await db.transaction(async () => {
+    // Serialize concurrent instances starting against the same Postgres database.
+    if (db.kind === 'postgres') await db.query('SELECT pg_advisory_xact_lock(724501)');
+    const applied = new Set((await db.query<{ id: number }>('SELECT id FROM schema_migrations')).map((row) => Number(row.id)));
+    for (const migration of migrations) {
+      if (applied.has(migration.id)) continue;
+      for (const statement of migration.statements) await db.query(statement);
+      await db.query('INSERT INTO schema_migrations (id,name,applied_at) VALUES (?,?,?)', [migration.id, migration.name, new Date().toISOString()]);
+    }
+  });
+}

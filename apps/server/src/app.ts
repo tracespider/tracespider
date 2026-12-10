@@ -6,6 +6,10 @@ import fastifyStatic from '@fastify/static';
 import { formatAiContext, sanitizeEvent, type Issue, type Project } from '@tracespider/core';
 import { sendAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
+import { SecretBox } from './auth/crypto.js';
+import { bootstrapAdmin, registerAuth } from './auth/routes.js';
+import { AuthStore } from './auth/store.js';
+import { assertLegacyToken, parseTrustProxy, resolveSecretKey, type TrustProxy } from './config.js';
 import { isInboundNoise, isLikelyExternalError } from './filters.js';
 import { IngestQueue } from './ingest-queue.js';
 import { registerMcp } from './mcp.js';
@@ -19,7 +23,14 @@ import { parseEvent } from './validation.js';
 export interface AppOptions {
   store?: Store;
   databaseUrl?: string;
+  /** Deprecated full-access Bearer token (TRACESPIDER_API_TOKEN). Prefer accounts and scoped API tokens. */
   apiToken?: string;
+  /** Key for encrypting 2FA secrets; resolved from TRACESPIDER_SECRET_KEY or a generated key file when omitted. */
+  secretKey?: string;
+  /** Fastify trustProxy setting; defaults to TRACESPIDER_TRUST_PROXY (off). */
+  trustProxy?: TrustProxy;
+  /** First owner created when no account exists; defaults to TRACESPIDER_ADMIN_EMAIL / TRACESPIDER_ADMIN_PASSWORD. */
+  bootstrapAdmin?: { email?: string; password?: string; name?: string };
   publicUrl?: string;
   logger?: boolean;
   agentEnabled?: boolean;
@@ -30,11 +41,30 @@ export interface AppOptions {
 }
 
 export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance & { store: Store }> {
-  const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy: true }) as unknown as FastifyInstance & { store: Store };
+  const legacyToken = options.apiToken ?? process.env.TRACESPIDER_API_TOKEN;
+  assertLegacyToken(legacyToken);
+  const secret = options.secretKey ? { key: options.secretKey, source: 'option' as const } : resolveSecretKey(options.databaseUrl);
+  const trustProxy = options.trustProxy ?? parseTrustProxy(process.env.TRACESPIDER_TRUST_PROXY);
+  const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy }) as unknown as FastifyInstance & { store: Store };
   const store = options.store ?? createStore(options.databaseUrl);
   await store.init();
   app.store = store;
-  const apiToken = options.apiToken ?? process.env.TRACESPIDER_API_TOKEN ?? 'tracespider-dev';
+  const authStore = new AuthStore(store.db);
+  const secrets = new SecretBox(secret.key);
+  if ('path' in secret && secret.path) app.log.info(`Using secret key file ${secret.path}. Back it up with the database; two-factor secrets cannot be decrypted without it.`);
+  if (legacyToken) app.log.warn('TRACESPIDER_API_TOKEN is deprecated and grants full access. Migrate to scoped API tokens.');
+  const admin = options.bootstrapAdmin ?? { email: process.env.TRACESPIDER_ADMIN_EMAIL, password: process.env.TRACESPIDER_ADMIN_PASSWORD, name: process.env.TRACESPIDER_ADMIN_NAME };
+  if (await bootstrapAdmin(authStore, admin)) app.log.info(`Created owner account ${admin.email}`);
+  if (!await authStore.countUsers()) {
+    app.log.warn(`No accounts exist yet. Open TraceSpider in a browser and complete setup with this code: ${secrets.setupCode()}${legacyToken ? ' (the existing TRACESPIDER_API_TOKEN is also accepted)' : ''}`);
+  }
+  const publicUrl = options.publicUrl ?? process.env.TRACESPIDER_PUBLIC_URL;
+  if (publicUrl?.startsWith('http://') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(publicUrl)) {
+    app.log.warn('TRACESPIDER_PUBLIC_URL uses plain HTTP. Serve TraceSpider over HTTPS so session cookies are marked Secure.');
+  }
+  const auth = registerAuth(app, { store, authStore, secrets, legacyToken, publicUrl });
+  const authPrune = setInterval(() => { void authStore.prune().catch((error) => app.log.warn(error)); }, 3600_000);
+  authPrune.unref();
   const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.TRACESPIDER_INGEST_PER_MINUTE ?? 600));
   const artifacts = options.artifactStore ?? (store.db.kind === 'sqlite'
     ? new LocalArtifactStore(process.env.TRACESPIDER_ARTIFACT_DIR ?? '.tracespider/artifacts')
@@ -42,10 +72,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const symbolicator = new SourceMapSymbolicator(artifacts, store);
   const ingestQueue = new IngestQueue((projectId, events) => store.ingestBatch(projectId, events), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
   const alertTimes = new Map<string, number>();
-  const auth = async (request: FastifyRequest, reply: FastifyReply) => {
-    const token = request.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
-    if (!safeEqual(token, apiToken)) return reply.code(401).send({ error: 'Unauthorized: use Authorization: Bearer TRACESPIDER_API_TOKEN' });
-  };
+  const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
   const project = async (request: FastifyRequest, reply: FastifyReply): Promise<Project | undefined> => {
     const { projectId } = request.params as { projectId: string };
     const value = await store.getProject(projectId);
@@ -76,6 +103,17 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     }
     return result;
   };
+
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('referrer-policy', 'same-origin');
+    reply.header('x-frame-options', 'DENY');
+    reply.header('cross-origin-opener-policy', 'same-origin');
+    reply.header('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    if (request.protocol === 'https') reply.header('strict-transport-security', 'max-age=31536000');
+    if (request.url.startsWith('/api/')) reply.header('cache-control', 'no-store');
+    return payload;
+  });
 
   app.addHook('onRequest', async (request, reply) => {
     if (/(?:events|envelope|sessions)/.test(request.url) && request.method !== 'GET') {
@@ -190,45 +228,54 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.post('/api/v1/:projectId/envelope', sentryIngest);
   app.post('/api/:projectId/envelope/', sentryIngest);
 
-  app.get('/api/v1/projects', { preHandler: auth }, async () => ({ projects: (await store.listProjects()).map(publicProject) }));
-  app.post('/api/v1/projects', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects', { preHandler: auth.require('project:read') }, async (request) => ({
+    projects: (await store.listProjects()).filter((item) => auth.canAccessProject(request.principal!, item.id)).map(publicProject),
+  }));
+  app.post('/api/v1/projects', { preHandler: auth.require('project:write') }, async (request, reply) => {
     const body = request.body as { name?: string; settings?: Project['settings'] };
+    if (request.principal!.projectIds) return reply.code(403).send({ error: 'Project-restricted tokens cannot create projects', code: 'forbidden' });
+    if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
     if (!body?.name?.trim()) return reply.code(400).send({ error: 'name is required' });
     const created = await store.createProject(body.name.trim().slice(0, 128), body.settings);
-    return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, options.publicUrl) });
+    await auth.audit(request, 'project.created', created.id, { name: created.name });
+    return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl) });
   });
-  app.patch('/api/v1/projects/:projectId', { preHandler: auth }, async (request, reply) => {
+  app.patch('/api/v1/projects/:projectId', { preHandler: auth.require('project:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const body = request.body as { name?: string; settings?: Project['settings'] };
+    if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
     const updated = await store.updateProject(current.id, body);
+    await auth.audit(request, 'project.updated', current.id, { name: body?.name, settings: body?.settings ? Object.keys(body.settings) : undefined });
     return { project: publicProject(updated!) };
   });
-  app.get('/api/v1/projects/:projectId/stats', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects/:projectId/stats', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     return store.stats(current.id);
   });
-  app.get('/api/v1/projects/:projectId/issues', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects/:projectId/issues', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const query = request.query as { status?: Issue['status'] | 'all'; query?: string; release?: string; environment?: string; limit?: string; offset?: string };
     const issues = await store.listIssues(current.id, { ...query, limit: Number(query.limit ?? 50), offset: Number(query.offset ?? 0) });
     return { issues };
   });
-  app.get('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.params as { issueId: string };
     const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
     return { issue, events: await store.listEvents(current.id, issueId) };
   });
-  app.patch('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth }, async (request, reply) => {
+  app.patch('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.params as { issueId: string };
     const { status } = request.body as { status?: Issue['status'] };
     if (!status || !['unresolved', 'resolved', 'ignored'].includes(status)) return reply.code(400).send({ error: 'Invalid status' });
     const issue = await store.updateIssueStatus(current.id, issueId, status);
-    return issue ? { issue } : reply.code(404).send({ error: 'Issue not found' });
+    if (!issue) return reply.code(404).send({ error: 'Issue not found' });
+    await auth.audit(request, 'issue.status_changed', issue.id, { projectId: current.id, status });
+    return { issue };
   });
-  app.get('/api/v1/projects/:projectId/issues/:issueId/events/:eventId/ai', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects/:projectId/issues/:issueId/events/:eventId/ai', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId, eventId } = request.params as { issueId: string; eventId: string };
     const [issue, event] = await Promise.all([store.getIssue(current.id, issueId), store.getEvent(current.id, issueId, eventId)]);
@@ -253,18 +300,20 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     await artifacts.put(current.id, release, name, content, debugId);
     return reply.code(201).send({ ok: true, release, name, debugId });
   };
-  app.put('/api/v1/artifacts/:projectId/:release/:name', { preHandler: auth, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
-  app.put('/api/v1/artifacts/:projectId/:release/*', { preHandler: auth, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
-  app.post('/api/v1/projects/:projectId/issues/:issueId/agent-runs', { preHandler: auth }, async (request, reply) => {
+  const artifactGuard = auth.require('artifact:write');
+  app.put('/api/v1/artifacts/:projectId/:release/:name', { preHandler: artifactGuard, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
+  app.put('/api/v1/artifacts/:projectId/:release/*', { preHandler: artifactGuard, bodyLimit: 20 * 1024 * 1024 }, uploadArtifact);
+  app.post('/api/v1/projects/:projectId/issues/:issueId/agent-runs', { preHandler: auth.require('agent:run') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     if (!options.agentEnabled && !current.settings.agent?.command) return reply.code(503).send({ error: 'Agent is disabled. Configure a project-level agent or TRACESPIDER_AGENT_ENABLED=true.' });
     const { issueId } = request.params as { issueId: string };
     const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
     const run = await store.createAgentRun(current, issue, issue.last_event_id, 'manual');
+    await auth.audit(request, 'agent.triggered', issue.id, { projectId: current.id, runId: run.id });
     return reply.code(202).send({ run });
   });
-  app.get('/api/v1/projects/:projectId/agent-runs', { preHandler: auth }, async (request, reply) => {
+  app.get('/api/v1/projects/:projectId/agent-runs', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.query as { issueId?: string };
     return { runs: await store.listAgentRuns(current.id, issueId) };
@@ -277,15 +326,15 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       ? /^\/api\/v1\/projects\/([^/]+)\/releases\/([^/]+)\/artifacts\/(.+)$/.exec(request.raw.url ?? '')
       : null;
     if (legacyArtifact) {
-      await auth(request, reply);
-      if (reply.sent) return;
       request.params = { projectId: legacyArtifact[1], release: legacyArtifact[2], '*': legacyArtifact[3] };
+      await artifactGuard(request, reply);
+      if (reply.sent) return;
       return uploadArtifact(request, reply);
     }
     if (request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
     return reply.code(404).send({ error: 'Not found' });
   });
-  app.addHook('onClose', async () => { await ingestQueue.close(); await store.close(); });
+  app.addHook('onClose', async () => { clearInterval(authPrune); await ingestQueue.close(); await store.close(); });
   return app;
 }
 

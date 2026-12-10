@@ -13,6 +13,7 @@
 - **Agent 自动修复**：项目级仓库配置、环境变量白名单、不可信日志边界、独立 worktree、验证命令、任务幂等/超时恢复/每小时配额，默认草稿 PR。
 - **生态接入**：原生 SDK、Sentry Envelope、OTLP/JSON Logs，以及支持排障和修复操作的 MCP Server。
 - **轻量 Dashboard**：无前端框架/运行时 CDN，指标、Issue、调用栈、轨迹、AI 日志复制和 Agent 操作集中在同一服务。
+- **账号与权限**：邮箱密码登录、TOTP 两步验证与恢复码、邀请制成员、四级角色、带权限范围的 API Token、审计日志和服务器端 CLI 兜底。
 
 ## 快速开始
 
@@ -21,10 +22,10 @@
 ```bash
 npm install
 npm run build
-TRACESPIDER_API_TOKEN='replace-with-a-long-random-token' npm start
+npm start
 ```
 
-打开 `http://localhost:3000`，使用上述 Token 登录，创建项目并复制 DSN。本地开发可使用默认 Token `tracespider-dev`；公开部署必须覆盖它。
+首次启动时还没有任何账号，服务端日志会打印一次性初始化码（`complete setup with this code: XXXX-XXXX-XXXX-XXXX`）。打开 `http://localhost:3000`，填写初始化码并创建所有者账号，然后创建项目并复制 DSN。账号体系、两步验证和 API Token 见 [账号、登录与权限](#账号登录与权限)。
 
 ### SDK
 
@@ -73,9 +74,11 @@ SDK 默认批量发送且不阻塞业务，`CompressionStream` 可用时自动 g
 
 构建时生成 `.map`，不要把 map 公开部署到静态站点。上传后的 map 只用于服务端还原：
 
+`TRACESPIDER_TOKEN` 是在 Dashboard **API Token** 页面创建的 Token，只需勾选 `artifact:write`，并可限定到该项目：
+
 ```bash
 curl -X PUT "$TRACESPIDER_URL/api/v1/artifacts/$PROJECT_ID/web%401.4.0/assets/app.js.map" \
-  -H "Authorization: Bearer $TRACESPIDER_API_TOKEN" \
+  -H "Authorization: Bearer $TRACESPIDER_TOKEN" \
   -H 'content-type: application/octet-stream' \
   --data-binary @dist/assets/app.js.map
 ```
@@ -100,9 +103,11 @@ npm start
 
 3. 在 Issue 详情点击 **Agent 修复 PR**，或复制 **AI 复现日志**给任意 Agent。多项目部署建议设置 `TRACESPIDER_AGENT_ENABLED=true`，然后按项目配置独立仓库、验证命令和防风暴配额：
 
+配置 Agent 命令需要 `agent:configure` 权限，只有所有者账号能授予（Agent 命令会在服务器上执行）：
+
 ```bash
-curl -X PATCH "$TRACESPIDER_URL/api/v1/$PROJECT_ID" \
-  -H "Authorization: Bearer $TRACESPIDER_API_TOKEN" -H 'content-type: application/json' \
+curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
+  -H "Authorization: Bearer $TRACESPIDER_TOKEN" -H 'content-type: application/json' \
   -d '{"settings":{"autoAgent":true,"agent":{"targetRepo":"/repos/checkout-web","command":"claude -p \"$(cat \"$TRACESPIDER_PROMPT_FILE\")\"","baseBranch":"main","verifyCommand":"npm test","mode":"draft","passEnv":["ANTHROPIC_API_KEY"],"minEvents":3,"maxPerHour":5}}}'
 ```
 
@@ -110,18 +115,80 @@ Agent 命令是管理员授予的受信任本机命令，只在新建的 worktre
 
 ## MCP 接入
 
-服务端提供 `POST /api/mcp`（Bearer 管理 Token），工具包括 `list_unresolved_issues`、`get_reproduction_pack`、`trigger_autofix`、`mark_issue_resolved`。在支持 Streamable HTTP MCP 的客户端中配置：
+服务端提供 `POST /api/mcp`（Bearer API Token），工具包括 `list_unresolved_issues`、`get_reproduction_pack`（需要 `issue:read`）、`mark_issue_resolved`（`issue:write`）和 `trigger_autofix`（`agent:run`）。`tools/list` 只返回 Token 有权调用的工具。只读排障可以只授予 `issue:read`。在支持 Streamable HTTP MCP 的客户端中配置：
 
 ```json
 {
   "mcpServers": {
     "tracespider": {
       "url": "https://errors.example.com/api/mcp",
-      "headers": { "Authorization": "Bearer YOUR_TRACESPIDER_API_TOKEN" }
+      "headers": { "Authorization": "Bearer tsp_YOUR_API_TOKEN" }
     }
   }
 }
 ```
+
+## 账号、登录与权限
+
+### 首次初始化
+
+实例没有任何账号时，`/setup` 需要初始化码才能创建所有者，防止公网上第一个访问的人抢先注册。初始化码打印在启动日志里，由密钥派生，多个实例共享同一个码。也可以用以下方式创建第一个所有者：
+
+- 设置 `TRACESPIDER_ADMIN_EMAIL` 和 `TRACESPIDER_ADMIN_PASSWORD`，启动时自动创建（已有账号时忽略）。适合 Docker / IaC。
+- 运行 `tracespider user create --email you@example.com --name You --role owner`。
+- 从旧版本升级：初始化码输入框也接受原来的 `TRACESPIDER_API_TOKEN`。
+
+### 登录与会话
+
+- 密码使用 scrypt（N=2^15, r=8, p=3）哈希，长度 8–128 位，不强制字符组合。
+- 会话保存在服务端，浏览器只拿到 `HttpOnly; SameSite=Lax` Cookie（HTTPS 下加 `Secure` 和 `__Host-` 前缀）。空闲 7 天或登录满 30 天后失效。改密码、禁用账号或重置两步验证会注销该用户的所有会话。
+- 用 Cookie 认证的写请求必须来自本站 Origin（CSRF 防护）。
+- 登录、两步验证、初始化和 Bearer 认证失败按 IP 和账号限速。失败超过上限返回 `429`。
+- 响应带 CSP、`X-Frame-Options: DENY`、`Referrer-Policy` 等安全头；HTTPS 下加 HSTS。
+
+### 两步验证
+
+在 **账号安全** 页面扫码绑定任意 TOTP App（Google Authenticator、1Password、Bitwarden 等），之后登录需要 6 位动态码。绑定时生成 10 个一次性恢复码，只显示一次。所有者可以在 **成员 → 安全策略** 中要求所有人开启，未开启的成员登录后必须先完成绑定。TOTP 密钥用 `TRACESPIDER_SECRET_KEY` 派生的 AES-256-GCM 密钥加密存储。
+
+### 角色
+
+| 角色 | 权限 |
+|---|---|
+| 所有者 owner | 全部权限，包括配置 Agent 命令、管理所有者、强制两步验证 |
+| 管理员 admin | 管理项目、邀请/禁用成员、查看审计日志、触发 Agent |
+| 成员 member | 查看和处理 Issue、上传 Source Map、触发 Agent |
+| 只读 viewer | 查看项目和 Issue |
+
+成员通过邀请链接加入。链接 7 天有效、只能用一次，Token 放在 URL 片段里，不会进入服务器日志。系统始终保留至少一个启用中的所有者。
+
+### API Token
+
+CI、MCP 客户端和脚本使用 **API Token** 页面创建的 `tsp_` 开头的 Token：
+
+- 权限范围：`project:read`、`project:write`、`issue:read`、`issue:write`、`artifact:write`、`agent:run`、`agent:configure`。不能超过创建者的角色；创建者被降级或禁用后，Token 的有效权限随之缩小或失效。
+- 可限定到指定项目，可设置 30 天、90 天、1 年或永不过期。
+- 只在创建时显示一次，数据库只保存 SHA-256 哈希。
+- 只能在登录会话中创建，Token 不能再创建 Token。成员管理和实例设置也只能在登录会话中操作，泄露的 Token 无法绕过两步验证。
+
+`TRACESPIDER_API_TOKEN` 已弃用：设置后仍可作为全权限 Bearer Token 使用并在日志中告警，生产环境要求至少 32 位且不能是 `tracespider-dev`。请改用 API Token 后移除该变量。
+
+### 审计日志
+
+管理员可在 **审计日志** 页面查看登录成功/失败、两步验证变更、Token 创建/吊销、成员邀请与角色变更、项目修改、Issue 状态变更和 Agent 触发记录，包括操作者和 IP。
+
+### 服务器端 CLI
+
+忘记密码或丢失两步验证设备时，在服务器上执行（与服务端使用相同的 `TRACESPIDER_DATABASE_URL`）：
+
+```bash
+tracespider user list
+tracespider user create --email bob@example.com --name Bob --role admin
+tracespider user reset-password --email bob@example.com   # 生成并打印新密码；--password-stdin 从标准输入读取
+tracespider user reset-2fa --email bob@example.com
+# Docker：docker exec -it <container> node apps/server/dist/index.js user reset-password --email bob@example.com
+```
+
+当前版本还没有 SMTP 邮件、OIDC/SSO 单点登录和 Passkey。邀请链接需要手动发送，找回密码通过 CLI 完成。
 
 ## 部署与扩展
 
@@ -132,15 +199,25 @@ Agent 命令是管理员授予的受信任本机命令，只在新建的 worktre
 ```bash
 docker build -t tracespider .
 docker run -p 3000:3000 -v tracespider-data:/data \
-  -e TRACESPIDER_API_TOKEN='replace-with-a-long-random-token' \
+  -e TRACESPIDER_PUBLIC_URL=https://errors.example.com \
   -e TRACESPIDER_DATABASE_URL=/data/tracespider.db tracespider
 ```
+
+SQLite 模式下，未设置 `TRACESPIDER_SECRET_KEY` 时会在数据库同目录生成 `secret.key`（权限 0600）。请和数据库一起备份；丢失后已绑定的两步验证无法解密，只能用 CLI 重置。
+
+### HTTPS 与反向代理
+
+公开部署应通过 HTTPS 访问，否则会话 Cookie 无法标记为 `Secure`。在 Nginx、Caddy 或负载均衡后运行时：
+
+- 设置 `TRACESPIDER_PUBLIC_URL` 为浏览器访问的地址。它用于 DSN、邀请链接、CSRF 的 Origin 校验和 Cookie 的 `Secure` 判断。
+- 设置 `TRACESPIDER_TRUST_PROXY`，否则服务端看到的 IP 都是代理地址，限速会按代理 IP 计算。取值 `true`（信任所有代理头）、跳数如 `1`，或逗号分隔的代理 IP/CIDR。**未经过代理时不要开启**，否则客户端可以伪造 `X-Forwarded-For` 绕过限速。
 
 ### 水平扩展：Postgres
 
 ```bash
 export TRACESPIDER_DATABASE_URL='postgresql://user:password@postgres:5432/tracespider'
 export TRACESPIDER_DB_POOL_SIZE=10
+export TRACESPIDER_SECRET_KEY="$(openssl rand -base64 32)"   # 所有实例使用同一个值
 npm start
 ```
 
@@ -152,16 +229,28 @@ npm start
 |---|---|---|
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP 监听 |
 | `TRACESPIDER_DATABASE_URL` | `.tracespider/tracespider.db` | SQLite 文件或 Postgres URL |
-| `TRACESPIDER_PUBLIC_URL` | 请求 Origin | 对外 DSN 地址，反向代理时建议设置 |
+| `TRACESPIDER_PUBLIC_URL` | 请求 Origin | 对外访问地址，用于 DSN、邀请链接、CSRF 校验和 Secure Cookie；反向代理时必须设置 |
+| `TRACESPIDER_SECRET_KEY` | SQLite：自动生成 `secret.key` | 加密两步验证密钥、派生初始化码，至少 32 位。Postgres 生产环境必填，所有实例相同 |
+| `TRACESPIDER_SECRET_KEY_FILE` | 数据库目录下 `secret.key` | 未设置 `TRACESPIDER_SECRET_KEY` 时密钥文件的位置 |
+| `TRACESPIDER_TRUST_PROXY` | 关闭 | 信任代理转发的 IP/协议头：`true`、跳数或代理 IP/CIDR 列表 |
+| `TRACESPIDER_ADMIN_EMAIL` / `TRACESPIDER_ADMIN_PASSWORD` / `TRACESPIDER_ADMIN_NAME` | 无 | 没有账号时启动自动创建所有者 |
 | `TRACESPIDER_RETENTION_DAYS` | `30` | 原始事件保留天数，Issue 与小时聚合保留 |
 | `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | SQLite 模式 Source Map gzip 目录 |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | 每实例每项目接收上限 |
-| `TRACESPIDER_API_TOKEN` | `tracespider-dev` | 管理 API / Dashboard Token |
+| `TRACESPIDER_API_TOKEN` | 无 | 已弃用的全权限 Bearer Token，仅为兼容旧部署保留；也可作为初始化码 |
 
-Postgres 表会自动创建。首次部署先运行一个实例完成建表，再扩展副本；生产环境应使用备份、连接池和数据库迁移流程管理后续变更。
+Postgres 表会自动创建，后续结构变更通过 `schema_migrations` 表按版本顺序执行，多个实例同时启动时用 advisory lock 串行迁移。升级前请先备份数据库。
 
 ## HTTP API
 
+管理接口接受登录会话 Cookie 或 `Authorization: Bearer tsp_...` API Token，所需权限见上文。数据上报接口只使用项目公开写入密钥。
+
+- `GET /api/v1/auth/session`、`POST /api/v1/auth/setup|login|mfa|logout`：初始化、登录、两步验证和登出。
+- `POST /api/v1/auth/password`、`GET /api/v1/auth/2fa`、`POST /api/v1/auth/2fa/setup|enable|disable|recovery-codes`：自己的账号安全设置（仅会话）。
+- `GET/POST /api/v1/tokens`、`DELETE /api/v1/tokens/:id`：API Token（仅会话）。
+- `GET /api/v1/users`、`PATCH /api/v1/users/:id`、`GET/POST /api/v1/invites`、`DELETE /api/v1/invites/:id`、`GET /api/v1/audit-logs`：成员管理与审计（`member:manage`，仅会话）。
+- `POST /api/v1/auth/invite/lookup|accept`：查看和接受邀请。
+- `GET/PATCH /api/v1/instance/settings`：实例安全策略，如强制两步验证（所有者）。
 - `POST /api/v1/:projectId/events`：单事件或 `{events:[...]}`，Header `X-TraceSpider-Key`，支持 gzip。
 - `POST /api/v1/:projectId/envelope`、`POST /api/:projectId/envelope/`：Sentry Envelope，`X-Sentry-Auth`。
 - `POST /v1/logs`：OTLP/JSON Logs，`X-TraceSpider-Key`；不支持 Protobuf。
@@ -182,7 +271,7 @@ Webhook JSON 使用 `X-TraceSpider-Timestamp` 和 `X-TraceSpider-Signature: sha2
 
 参考了官方文档中的成熟能力：[Sentry Issue 指纹聚合](https://docs.sentry.io/product/issues/issue-details/error-issues/)、[Sentry Breadcrumbs](https://docs.sentry.io/product/issues/issue-details/breadcrumbs/) 与 [Source Maps](https://docs.sentry.io/platforms/javascript/sourcemaps/)，[Rollbar Telemetry](https://docs.rollbar.com/docs/rollbarjs-telemetry)、[自定义分组](https://docs.rollbar.com/docs/custom-grouping)，以及 [Bugsnag 用户影响](https://docs.bugsnag.com/platforms/javascript/automatically-captured-data/) 和 [错误分组](https://docs.bugsnag.com/product/error-grouping/)。
 
-TraceSpider 专注“可操作错误”而非替代完整 APM/日志平台：原始事件 JSON + 小时聚合桶 + 少量索引字段，写入使用 25ms/200 条微批和热点 Issue 预聚合。会话回放、移动端 dSYM/ProGuard、多租户 SSO、OTLP Protobuf、条件 Snooze、Resolved in Next Release、Issue 手动合并/拆分不在当前版本内。Redis/Kafka、ClickHouse、S3/R2 与 Postgres 分区属于超大规模按需扩展，不是默认部署的隐含依赖，也不以未实测的吞吐量作为承诺。
+TraceSpider 专注“可操作错误”而非替代完整 APM/日志平台：原始事件 JSON + 小时聚合桶 + 少量索引字段，写入使用 25ms/200 条微批和热点 Issue 预聚合。会话回放、移动端 dSYM/ProGuard、OIDC/SAML 单点登录、OTLP Protobuf、条件 Snooze、Resolved in Next Release、Issue 手动合并/拆分不在当前版本内。Redis/Kafka、ClickHouse、S3/R2 与 Postgres 分区属于超大规模按需扩展，不是默认部署的隐含依赖，也不以未实测的吞吐量作为承诺。
 
 ## 开发验证
 
@@ -190,6 +279,7 @@ TraceSpider 专注“可操作错误”而非替代完整 APM/日志平台：原
 
 ```bash
 npm run build
+npm test
 ```
 
-发布前应验证完整 ingest → Issue → AI 日志 → 回归链路，并在临时 Git 仓库验证 Agent 的隔离修改与无变更保护。Postgres 适配器使用相同 Store 实现；没有外部数据库的环境不应把 SQLite 验证当作 Postgres 集成验证。
+`npm test` 运行服务端测试（Node 内置 test runner），覆盖初始化、登录限速、CSRF、两步验证、邀请、角色和 API Token 权限。发布前应验证完整 ingest → Issue → AI 日志 → 回归链路，并在临时 Git 仓库验证 Agent 的隔离修改与无变更保护。Postgres 适配器使用相同 Store 实现；没有外部数据库的环境不应把 SQLite 验证当作 Postgres 集成验证。

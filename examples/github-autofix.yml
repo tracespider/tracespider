@@ -15,6 +15,7 @@ jobs:
         with: { fetch-depth: 0 }
       - name: Fetch signed reproduction context
         env:
+          # A TraceSpider API token with only the issue:read scope, limited to this project.
           TRACESPIDER_API_TOKEN: ${{ secrets.TRACESPIDER_API_TOKEN }}
         run: |
           curl -fSL "$TRACESPIDER_URL/api/v1/${{ github.event.client_payload.project_id }}/issues/${{ github.event.client_payload.issue_id }}/events/${{ github.event.client_payload.event_id }}/ai" \

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { culprit, fingerprintEvent, issueTitle, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { migrate } from './migrations.js';
 
 export interface DbAdapter {
   kind: 'sqlite' | 'postgres';
@@ -15,7 +16,7 @@ interface ProjectCacheEntry { value: Project | null; expires: number }
 export class Store {
   private projectCache = new Map<string, ProjectCacheEntry>();
   constructor(readonly db: DbAdapter) {}
-  init() { return this.db.init(); }
+  async init() { await this.db.init(); await migrate(this.db); }
   close() { return this.db.close(); }
 
   async createProject(name: string, settings: Project['settings'] = {}): Promise<Project> {

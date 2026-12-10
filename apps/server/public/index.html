@@ -7,26 +7,74 @@
   <title>TraceSpider · Error intelligence</title>
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body data-auth="out">
   <div class="shell">
     <aside>
       <a class="brand" href="/"><span class="mark">T</span><span>TraceSpider<small>ERROR INTELLIGENCE</small></span></a>
-      <nav>
+      <nav id="main-nav">
         <button class="nav active" data-view="issues">Issues <span id="nav-count"></span></button>
         <button class="nav" data-view="setup">接入与设置</button>
+        <button class="nav" data-view="account">账号安全</button>
+        <button class="nav" data-view="tokens">API Token</button>
+        <button class="nav" data-view="members" data-permission="member:manage">成员</button>
+        <button class="nav" data-view="audit" data-permission="member:manage">审计日志</button>
       </nav>
-      <div class="aside-bottom"><span class="status-dot"></span> Self-hosted · AI ready</div>
+      <div class="aside-bottom"><span class="status-dot"></span> <span id="whoami">Self-hosted · AI ready</span></div>
     </aside>
     <main>
       <header>
-        <div><p class="eyebrow">OBSERVABILITY WORKSPACE</p><h1 id="page-title">Issues</h1></div>
-        <div class="header-actions"><select id="project-select" aria-label="选择项目"></select><button id="new-project" class="secondary">新建项目</button><button id="logout" class="icon-button" title="退出">退出</button></div>
+        <div><p class="eyebrow">OBSERVABILITY WORKSPACE</p><h1 id="page-title">TraceSpider</h1></div>
+        <div class="header-actions"><select id="project-select" aria-label="选择项目"></select><button id="new-project" class="secondary" data-permission="project:write">新建项目</button><button id="logout" class="icon-button" title="退出登录">退出</button></div>
       </header>
-      <section id="auth" class="auth-card">
-        <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>进入你的监控空间</h2><p>输入服务端 <code>TRACESPIDER_API_TOKEN</code>。令牌只保存在当前标签页。</p>
-        <form id="auth-form"><input id="token" type="password" value="tracespider-dev" autocomplete="off" required><button>连接</button></form>
+
+      <section id="auth" class="auth-card" hidden>
+        <div id="auth-setup" hidden>
+          <p class="eyebrow">FIRST RUN</p><h2>创建所有者账号</h2>
+          <p>在服务端启动日志中找到初始化码（形如 <code>ABCD-EFGH-…</code>）。从旧版本升级时，也可以填写原来的 <code>TRACESPIDER_API_TOKEN</code>。</p>
+          <form id="setup-form" class="stack-form">
+            <label>初始化码<input name="setupCode" autocomplete="off" required></label>
+            <label>名字<input name="name" autocomplete="name" required maxlength="100"></label>
+            <label>邮箱<input name="email" type="email" autocomplete="email" required></label>
+            <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>创建并登录</button>
+          </form>
+        </div>
+        <div id="auth-login" hidden>
+          <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>登录 TraceSpider</h2>
+          <form id="login-form" class="stack-form">
+            <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+            <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+            <button>登录</button>
+          </form>
+          <p class="issue-meta">忘记密码时，请管理员在服务器上运行 <code>tracespider user reset-password --email 你的邮箱</code>。</p>
+        </div>
+        <div id="auth-mfa" hidden>
+          <p class="eyebrow">TWO-FACTOR</p><h2>两步验证</h2>
+          <p>输入身份验证器 App 中的 6 位动态码。手机不在身边时，可以输入一个恢复码。</p>
+          <form id="mfa-form" class="stack-form">
+            <label>验证码或恢复码<input name="code" autocomplete="one-time-code" inputmode="text" required maxlength="16"></label>
+            <button>验证</button>
+          </form>
+          <button type="button" class="back" id="mfa-cancel">← 返回登录</button>
+        </div>
+        <div id="auth-invite" hidden>
+          <p class="eyebrow">INVITATION</p><h2>加入 TraceSpider</h2>
+          <p id="invite-info"></p>
+          <form id="invite-form" class="stack-form">
+            <label>名字<input name="name" autocomplete="name" required maxlength="100"></label>
+            <label>设置密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>创建账号</button>
+          </form>
+        </div>
+        <div id="auth-force-2fa" hidden>
+          <p class="eyebrow">REQUIRED</p><h2>请先开启两步验证</h2>
+          <p>管理员要求所有成员开启两步验证。完成设置后即可进入。</p>
+          <div id="force-2fa-body"></div>
+          <button type="button" class="back" id="force-2fa-logout">退出登录</button>
+        </div>
         <p id="auth-error" class="error-text"></p>
       </section>
+
       <section id="app" hidden>
         <div id="issues-view">
           <div class="metrics" id="metrics"></div>
@@ -35,10 +83,15 @@
         </div>
         <div id="detail-view" hidden></div>
         <div id="setup-view" hidden></div>
+        <div id="account-view" hidden></div>
+        <div id="tokens-view" hidden></div>
+        <div id="members-view" hidden></div>
+        <div id="audit-view" hidden></div>
       </section>
     </main>
   </div>
   <dialog id="project-dialog"><form id="project-form"><div class="dialog-head"><h2>创建项目</h2><button type="button" class="icon-button" id="close-dialog">关闭</button></div><label>项目名称<input name="name" placeholder="例如：checkout-web" required maxlength="128"></label><label>允许来源（可选，逗号分隔）<input name="origins" placeholder="https://app.example.com"></label><div class="dialog-actions"><button type="button" class="secondary" id="cancel-project">取消</button><button>创建并获取 DSN</button></div></form></dialog>
+  <dialog id="ask-dialog"><form id="ask-form" method="dialog"><div class="dialog-head"><h2 id="ask-title"></h2></div><p id="ask-text" class="issue-meta"></p><div id="ask-fields"></div><div class="dialog-actions"><button type="button" class="secondary" id="ask-cancel">取消</button><button id="ask-submit">确定</button></div></form></dialog>
   <div id="toast" role="status"></div>
   <script type="module" src="/app.js"></script>
 </body>
