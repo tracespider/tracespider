@@ -7,7 +7,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Complete capture**: Browser global errors, unhandled promise rejections, and Node exceptions; `Error.cause` chains, raw and source-mapped stack traces, user, session, trace, request, and custom tags/contexts/extra.
 - **Path to the error**: Semantic clicks, SPA/browser navigation, Fetch/XHR status, duration, and error response summaries, console and custom breadcrumbs; React/Vue component context, Node local source and outgoing requests, and W3C `traceparent` correlation between frontend and backend.
 - **Noise reduction and diagnosis**: Environment-scoped fingerprints that survive new deploys (build hashes, script hosts, and minified function names are ignored), cross-browser message normalization, custom fingerprints, client-side limits for error loops, affected user counts, inbound noise filters, release tracking, automatic reopening of resolved issues on regression, resolving in the next or a named release, ignoring until a number of events, users, or a time, assignment, a search syntax with tag filters such as `browser.name:Safari release:1.4 events:>100`, per-issue tag breakdowns, and sorting.
-- **Production debugging**: Source map resolution by path or Debug ID, LRU cache, 5 lines of source before and after each frame, signed webhooks, and Release Health crash-free session rate.
+- **Production debugging**: Source map resolution by path or Debug ID, a CLI and Vite/Rollup/webpack/esbuild plugins that add debug IDs and upload maps, LRU cache, 5 lines of source before and after each frame, signed webhooks, and Release Health crash-free session rate.
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
 - **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
@@ -79,9 +79,64 @@ Trace IDs link events that belong together: in the browser, every error and outg
 
 ### Source maps
 
-Generate `.map` files at build time, but don't deploy them publicly to your static site. Uploaded maps are used only for server-side resolution.
+Generate source maps at build time, but don't deploy them publicly to your static site. Uploaded maps are used only for server-side resolution.
 
-`TRACESPIDER_TOKEN` is a token created on the dashboard's **API Token** page. It only needs `artifact:write` and can be limited to the project:
+`@tracespider/cli` gives each script and its map a **debug ID**, then uploads the maps. The browser SDK reports the debug ID of every script in a stack, so each frame is resolved with the exact map of its own file, regardless of CDN paths or release names. Like the SDK, the package is not on the npm registry until its first public release; use the workspace package until then.
+
+```bash
+npm install --save-dev @tracespider/cli
+```
+
+The upload token (`TRACESPIDER_TOKEN`) is created on the dashboard's **API Token** page. It only needs `artifact:write` and can be limited to the project. Use the same release name as the SDK's `release` option.
+
+**Build plugins** for Vite, Rollup, webpack 5, and esbuild add debug IDs during the build and upload the maps when it finishes:
+
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite';
+import tracespider from '@tracespider/cli/vite';
+
+export default defineConfig({
+  build: { sourcemap: 'hidden' }, // Generate maps without referencing them from the deployed scripts
+  plugins: [tracespider({ release: process.env.RELEASE })],
+});
+```
+
+```js
+// webpack.config.js
+import { TraceSpiderWebpackPlugin } from '@tracespider/cli/webpack';
+
+export default {
+  devtool: 'hidden-source-map',
+  plugins: [new TraceSpiderWebpackPlugin({ release: process.env.RELEASE })],
+};
+```
+
+With Rollup, use `@tracespider/cli/rollup` and `output.sourcemap: 'hidden'` (or `true`). With esbuild, use `@tracespider/cli/esbuild` and `sourcemap: 'external'` (or `true`). Every plugin takes the same options:
+
+| Option | Default | Description |
+|---|---|---|
+| `url`, `project`, `release`, `authToken` | `TRACESPIDER_URL`, `TRACESPIDER_PROJECT`, `TRACESPIDER_RELEASE`, `TRACESPIDER_TOKEN` | Server, project ID, release name, and upload token |
+| `urlPrefix` | Vite `base`, webpack `output.publicPath`, or esbuild `publicPath` when it is a fixed path | URL path the files are served under, such as `/static/` |
+| `inject` | `true` | Add debug IDs to the scripts and maps |
+| `upload` | Upload when all four settings are present | `false` never uploads; `true` fails the build when a setting is missing |
+| `deleteAfterUpload` | `false` | Delete the map files after a successful upload so they are not deployed |
+| `failOnError` | `false` | Fail the build when an upload fails; by default the error is only logged |
+| `silent` | `false` | Hide informational messages |
+
+The Vite plugin runs only for client builds (not SSR). The webpack plugin does not upload in watch mode. Inline source maps are not supported.
+
+**The CLI** works with any build tool:
+
+```bash
+npx tracespider-cli sourcemaps inject dist
+TRACESPIDER_TOKEN=... npx tracespider-cli sourcemaps upload dist \
+  --url https://errors.example.com --project "$PROJECT_ID" --release web@1.4.0 --url-prefix /static/ --delete-after
+```
+
+`inject` processes every `.js`, `.mjs`, and `.cjs` file with an external map: the file named by its `sourceMappingURL` comment, or `<file>.map` next to it for hidden maps. It adds a short snippet at the start of the script (after any hashbang and `'use strict'`) that registers the ID before other code runs, a `//# debugId=` comment, and `debugId` and `debug_id` fields in the map. The snippet adds no line, and the map is shifted on that one line, so every mapping stays exact. Running `inject` again keeps existing debug IDs, including those written by `sentry-cli`. Deploy the injected scripts. `upload` sends each map gzip-compressed with its script's debug ID, four at a time, and retries network errors, 429, and 5xx responses; `--dry-run` shows what either command would do. `--url`, `--project`, and `--release` default to `TRACESPIDER_URL`, `TRACESPIDER_PROJECT`, and `TRACESPIDER_RELEASE`; the token is only read from `TRACESPIDER_TOKEN`.
+
+Each map is uploaded under the script's path relative to the directory, prefixed with `--url-prefix`, plus `.map`: `dist/assets/app.js` served at `/static/assets/app.js` becomes `static/assets/app.js.map`. Events without a debug ID (for example from scripts built without the plugin) are resolved by release and path: the server tries the script's URL path plus `.map`, then its file name plus `.map`. You can also upload a map directly:
 
 ```bash
 curl -X PUT "$TRACESPIDER_URL/api/v1/artifacts/$PROJECT_ID/web%401.4.0/assets/app.js.map" \
@@ -90,9 +145,9 @@ curl -X PUT "$TRACESPIDER_URL/api/v1/artifacts/$PROJECT_ID/web%401.4.0/assets/ap
   --data-binary @dist/assets/app.js.map
 ```
 
-The artifact name must match the minified script's file name with `.map` appended, for example `app.a1b2c3.js.map` for `app.a1b2c3.js`. With SQLite, maps are stored gzip-compressed in `.tracespider/artifacts` by default. With Postgres, they are stored in the shared database by default. Parsed `TraceMap` objects are kept in a bounded LRU cache.
+With SQLite, maps are stored gzip-compressed in `.tracespider/artifacts` by default. With Postgres, they are stored in the shared database by default. Parsed `TraceMap` objects are kept in a bounded LRU cache.
 
-**Debug IDs** make resolution independent of CDN paths and release names. If your build injects debug IDs into each bundle and its map (for example with `sentry-cli sourcemaps inject`), upload the maps as usual: the server reads the `debug_id` field from each map. The browser SDK finds the injected IDs and reports one per script in `debug_meta.images`, and the server resolves every frame with the map of its own file, falling back to the release and path when no map matches. Events from Sentry SDKs carry the same `debug_meta`. The older event-level `debug_id` field is deprecated; the server only uses it when every frame comes from the same file.
+The server reads the `debug_id` or `debugId` field from each uploaded map, so maps from other tools that inject debug IDs work too. The browser SDK reports one ID per script in `debug_meta.images`, and the server resolves every frame with the map of its own file, falling back to the release and path when no map matches. Events from Sentry SDKs carry the same `debug_meta`. The older event-level `debug_id` field is deprecated; the server only uses it when every frame comes from the same file.
 
 ## Issue search
 
@@ -442,4 +497,4 @@ npm run bench   # Ingest throughput through the HTTP route, in process, on a tem
 TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
+`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.

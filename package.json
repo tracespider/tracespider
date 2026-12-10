@@ -12,7 +12,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build -w @tracespider/core && npm run build -w @tracespider/sdk && npm run build -w @tracespider/agent && npm run build -w @tracespider/server",
+    "build": "npm run build -w @tracespider/core && npm run build -w @tracespider/sdk && npm run build -w @tracespider/cli && npm run build -w @tracespider/agent && npm run build -w @tracespider/server",
     "dev": "npm run dev -w @tracespider/server",
     "start": "node apps/server/dist/index.js",
     "typecheck": "npm run build",
@@ -20,7 +20,7 @@
     "changeset": "changeset",
     "version:packages": "changeset version",
     "release:packages": "npm run build && changeset publish",
-    "pack:check": "npm pack -w @tracespider/core --dry-run && npm pack -w @tracespider/sdk --dry-run",
+    "pack:check": "npm pack -w @tracespider/core --dry-run && npm pack -w @tracespider/sdk --dry-run && npm pack -w @tracespider/cli --dry-run",
     "demo": "node examples/node-demo.mjs",
     "bench": "node scripts/bench-ingest.mjs"
   },

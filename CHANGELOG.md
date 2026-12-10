@@ -43,6 +43,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - `GET .../issues/:issueId/events` pages back through an issue's stored events, and `GET /api/v1/assignees` lists the accounts issues can be assigned to.
 - Alert rules: alert on new issues, regressions, spikes, or N events within M minutes, filtered by level and environment, and send to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email. Rules are managed on the Setup page or through `/api/v1/projects/:id/alert-rules`, can send a test alert, and store channel URLs and secrets encrypted.
 - The issue page shows the issue's events per hour, its most common tag values (click one to search for it), assignment and resolve options, and Newer/Older buttons to step through stored events. The issue list adds an Ignored filter and sorting.
+- `@tracespider/cli`: `tracespider-cli sourcemaps inject` adds debug IDs to built scripts and their source maps without changing any mapping, and `tracespider-cli sourcemaps upload` uploads the maps with retries. Plugins for Vite, Rollup, webpack 5, and esbuild do both during the build, with options to delete the maps after upload and to fail the build on upload errors.
 
 ### Changed
 

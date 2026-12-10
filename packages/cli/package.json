@@ -1,0 +1,78 @@
+{
+  "name": "@tracespider/cli",
+  "version": "0.1.0",
+  "description": "TraceSpider command line tool and Vite, Rollup, webpack, and esbuild plugins for source map debug IDs and uploads",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "tracespider-cli": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js"
+    },
+    "./rollup": {
+      "types": "./dist/rollup.d.ts",
+      "import": "./dist/rollup.js"
+    },
+    "./webpack": {
+      "types": "./dist/webpack.d.ts",
+      "import": "./dist/webpack.js"
+    },
+    "./esbuild": {
+      "types": "./dist/esbuild.d.ts",
+      "import": "./dist/esbuild.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tracespider/tracespider.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/tracespider/tracespider#readme",
+  "bugs": {
+    "url": "https://github.com/tracespider/tracespider/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p test/tsconfig.json && node --import tsx --test test/*.test.ts",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "error-monitoring",
+    "source-maps",
+    "debug-id",
+    "vite-plugin",
+    "rollup-plugin",
+    "webpack-plugin",
+    "esbuild-plugin",
+    "tracespider"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "@tracespider/core": "0.1.0",
+    "esbuild": "^0.28.2",
+    "rollup": "^4.70.2",
+    "vite": "^8.4.2",
+    "webpack": "^5.113.0"
+  }
+}
