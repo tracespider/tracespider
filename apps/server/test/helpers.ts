@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import pg from 'pg';
 import { buildApp } from '../src/app.js';
 import { SecretBox } from '../src/auth/crypto.js';
 import type { MailMessage, Mailer } from '../src/mailer.js';
@@ -10,7 +12,23 @@ export const SECRET = 'test-secret-key-that-is-at-least-32-chars';
 export type App = FastifyInstance & { store: unknown };
 
 export async function newApp(options: Parameters<typeof buildApp>[0] = {}): Promise<App> {
-  return buildApp({ databaseUrl: ':memory:', secretKey: SECRET, logger: false, mailer: null, ...options }) as Promise<App>;
+  return buildApp({ databaseUrl: await testDatabaseUrl(), secretKey: SECRET, logger: false, mailer: null, ...options }) as Promise<App>;
+}
+
+/**
+ * In-memory SQLite by default. Set TRACESPIDER_TEST_DATABASE_URL to a Postgres URL to run the suite against Postgres;
+ * every app then gets its own empty schema.
+ */
+export async function testDatabaseUrl(): Promise<string> {
+  const base = process.env.TRACESPIDER_TEST_DATABASE_URL;
+  if (!base) return ':memory:';
+  const schema = `test_${randomUUID().replaceAll('-', '')}`;
+  const client = new pg.Client({ connectionString: base });
+  await client.connect();
+  try { await client.query(`CREATE SCHEMA ${schema}`); } finally { await client.end(); }
+  const url = new URL(base);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  return url.toString();
 }
 
 export function cookieFrom(response: { headers: Record<string, unknown> }): string {

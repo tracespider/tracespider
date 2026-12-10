@@ -19,6 +19,8 @@ export interface IngestResult {
   /** The issue's event count before this event. Only the first event of a batch for an issue carries the real value. */
   countBefore?: number;
   receivedAt: string;
+  /** False when the event was only counted: busy issues keep a sample of their events (see Store.eventsPerIssueHour). */
+  stored: boolean;
 }
 
 interface ProjectCacheEntry { value: Project | null; expires: number }
@@ -28,6 +30,13 @@ type StoredWebhook = NonNullable<Project['settings']['alertWebhook']> & { secret
 export class Store {
   private projectCache = new Map<string, ProjectCacheEntry>();
   private codec?: SecretCodec;
+  private pruning?: Promise<PruneResult>;
+  /**
+   * Events of one issue stored in full per hour before sampling starts; 0 stores every event. Beyond the limit,
+   * the k-th event of the hour is stored with probability limit/k, so storage grows with the logarithm of the volume
+   * while recent samples keep arriving. Every event is still counted.
+   */
+  eventsPerIssueHour = 100;
   constructor(readonly db: DbAdapter) {}
 
   /** Encrypts project secrets (alert webhook signing secrets) before they are written to the database. */
@@ -117,7 +126,7 @@ export class Store {
       const groups = new Map<string, Array<{ event: TraceSpiderEvent; index: number }>>();
       events.forEach((event, index) => {
         const duplicateIssue = duplicateMap.get(event.event_id);
-        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false, receivedAt }; return; }
+        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false, receivedAt, stored: true }; return; }
         const fingerprint = fingerprintEvent(event);
         const group = groups.get(fingerprint) ?? [];
         group.push({ event, index });
@@ -163,23 +172,27 @@ export class Store {
           const inserted = await this.db.query<{ issue_id: string }>('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id', [issueId, userHash]);
           if (inserted.length) newUsers++;
         }
-        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=?,last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=? RETURNING *`, [
+        const keep = await this.sampleEvents(projectId, issueId, group.map(({ event }) => event), isNew || isRegression);
+        const latestStored = group.filter((_, position) => keep[position]).reduce<TraceSpiderEvent | undefined>((a, { event }) => !a || event.timestamp > a.timestamp ? event : a, undefined);
+        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=COALESCE(?,last_event_id),last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=? RETURNING *`, [
           issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp,
-          group.length, newUsers, latest.event_id, latest.release ?? null, latest.environment, issueId,
+          group.length, newUsers, latestStored?.event_id ?? null, latest.release ?? null, latest.environment, issueId,
         ]);
         const issue = issueFrom(updatedRows[0]);
         let countBefore = issue.event_count - group.length;
         const hourly = new Map<string, number>();
-        for (const { event, index } of group) {
-          await this.db.query('INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)', [
-            event.event_id, projectId, issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event),
-          ]);
+        for (const [position, { event, index }] of group.entries()) {
+          if (keep[position]) {
+            await this.db.query('INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)', [
+              event.event_id, projectId, issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event),
+            ]);
+          }
           if (event.level === 'fatal' && event.session_id && event.release) {
             await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES (?,?,?,?,?, 'crashed') ON CONFLICT(project_id,session_id) DO UPDATE SET status='crashed'`, [projectId, event.session_id, event.release, event.environment, event.timestamp]);
           }
           const bucket = event.timestamp.slice(0, 13);
           hourly.set(bucket, (hourly.get(bucket) ?? 0) + 1);
-          results[index] = { eventId: event.event_id, issueId, isNew, isRegression, issue, countBefore, receivedAt };
+          results[index] = { eventId: event.event_id, issueId, isNew, isRegression, issue, countBefore, receivedAt, stored: keep[position] };
           isNew = false;
           isRegression = false;
           countBefore = issue.event_count;
@@ -296,19 +309,55 @@ export class Store {
     await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error='Worker stopped or timed out before completion.' WHERE status='running' AND started_at<?`, [new Date().toISOString(), before]);
   }
 
-  async prune(before: string): Promise<number> {
+  /** Decides which events of one issue batch are stored in full. The first event of a new or regressed issue always is. */
+  private async sampleEvents(projectId: string, issueId: string, events: TraceSpiderEvent[], keepFirst: boolean): Promise<boolean[]> {
+    const limit = this.eventsPerIssueHour;
+    if (!(limit > 0)) return events.map(() => true);
+    const buckets = [...new Set(events.map((event) => event.timestamp.slice(0, 13)))];
+    const seen = new Map<string, number>();
+    const rows = await this.db.query<{ hour_bucket: string; event_count: number }>(`SELECT hour_bucket,event_count FROM issue_hourly_stats WHERE project_id=? AND issue_id=? AND hour_bucket IN (${buckets.map(() => '?').join(',')})`, [projectId, issueId, ...buckets]);
+    for (const row of rows) seen.set(row.hour_bucket, Number(row.event_count));
+    return events.map((event, position) => {
+      const bucket = event.timestamp.slice(0, 13);
+      const k = (seen.get(bucket) ?? 0) + 1;
+      seen.set(bucket, k);
+      return (keepFirst && position === 0) || k <= limit || Math.random() < limit / k;
+    });
+  }
+
+  /**
+   * Deletes raw events and sessions older than `eventsBefore`, and hourly counts older than `statsBefore`. User
+   * fingerprints of issues last seen before `statsBefore` go too; a user who hits such an issue again counts as new.
+   * Works in small batches so ingest keeps running, and never overlaps with a prune that is still in progress.
+   */
+  prune(eventsBefore: string, statsBefore: string = eventsBefore): Promise<PruneResult> {
+    this.pruning ??= this.pruneAll(eventsBefore, statsBefore).finally(() => { this.pruning = undefined; });
+    return this.pruning;
+  }
+
+  private async pruneAll(eventsBefore: string, statsBefore: string): Promise<PruneResult> {
+    const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0 };
+    result.events = await this.deleteInBatches('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000) RETURNING id', [eventsBefore]);
+    for (const { id } of await this.db.query<{ id: string }>('SELECT id FROM projects')) {
+      result.sessions += await this.deleteInBatches('DELETE FROM sessions WHERE project_id=? AND session_id IN (SELECT session_id FROM sessions WHERE project_id=? AND started_at<? LIMIT 2000) RETURNING session_id', [id, id, eventsBefore]);
+      result.hourlyStats += await this.deleteInBatches('DELETE FROM issue_hourly_stats WHERE project_id=? AND (issue_id,hour_bucket) IN (SELECT issue_id,hour_bucket FROM issue_hourly_stats WHERE project_id=? AND hour_bucket<? LIMIT 2000) RETURNING hour_bucket', [id, id, statsBefore.slice(0, 13)]);
+      result.issueUsers += await this.deleteInBatches('DELETE FROM issue_users WHERE (issue_id,user_hash) IN (SELECT issue_id,user_hash FROM issue_users WHERE issue_id IN (SELECT id FROM issues WHERE project_id=? AND last_seen<?) LIMIT 2000) RETURNING user_hash', [id, statsBefore]);
+    }
+    return result;
+  }
+
+  private async deleteInBatches(sql: string, params: unknown[]): Promise<number> {
     let total = 0;
-    for (let batch = 0; batch < 100; batch++) {
-      const rows = await this.db.query<{ id: string }>('SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000', [before]);
-      if (!rows.length) break;
-      await this.db.query(`DELETE FROM events WHERE id IN (${rows.map(() => '?').join(',')})`, rows.map((row) => row.id));
+    for (;;) {
+      const rows = await this.db.query(sql, params);
       total += rows.length;
-      if (rows.length < 2000) break;
+      if (rows.length < 2000) return total;
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    return total;
   }
 }
+
+export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number }
 
 function projectFrom(row: Record<string, unknown>): Project {
   return { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };

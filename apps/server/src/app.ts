@@ -49,6 +49,8 @@ export interface AppOptions {
   artifactStore?: ArtifactStore;
   ingestFlushMs?: number;
   ingestBatchSize?: number;
+  /** Events per issue and hour stored in full before sampling; 0 stores every event. Defaults to TRACESPIDER_EVENTS_PER_ISSUE_HOUR (100). */
+  eventsPerIssueHour?: number;
 }
 
 export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance & { store: Store }> {
@@ -58,6 +60,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const trustProxy = options.trustProxy ?? parseTrustProxy(process.env.TRACESPIDER_TRUST_PROXY);
   const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy }) as unknown as FastifyInstance & { store: Store };
   const store = options.store ?? createStore(options.databaseUrl);
+  store.eventsPerIssueHour = nonNegative('TRACESPIDER_EVENTS_PER_ISSUE_HOUR', options.eventsPerIssueHour ?? process.env.TRACESPIDER_EVENTS_PER_ISSUE_HOUR, 100);
   const secrets = new SecretBox(secret.key);
   store.useSecretCodec(secrets);
   await store.init();
@@ -428,6 +431,13 @@ function decodeBody(body: string | Buffer, encoding: string | undefined, maxOutp
 function jsonBody(body: unknown): unknown {
   if (!Buffer.isBuffer(body) && typeof body !== 'string') return body;
   try { return JSON.parse(body.toString()); } catch { return undefined; }
+}
+
+function nonNegative(name: string, value: number | string | undefined, fallback: number): number {
+  if (value === undefined || value === '') return fallback;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) throw new Error(`${name} must be a number of 0 or more`);
+  return Math.floor(number);
 }
 
 function safeEqual(left: string, right: string): boolean {

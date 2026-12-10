@@ -34,7 +34,11 @@ async function startServer(): Promise<void> {
   }, (message) => app.log.info(message)) : undefined;
   worker?.start();
   const retentionDays = Number(process.env.TRACESPIDER_RETENTION_DAYS ?? 30);
-  const prune = () => app.store.prune(new Date(Date.now() - retentionDays * 86400_000).toISOString()).catch((error) => app.log.warn(error));
+  const statsRetentionDays = Math.max(retentionDays, Number(process.env.TRACESPIDER_STATS_RETENTION_DAYS ?? 90));
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86400_000).toISOString();
+  const prune = () => app.store.prune(daysAgo(retentionDays), daysAgo(statsRetentionDays))
+    .then((removed) => { if (Object.values(removed).some(Boolean)) app.log.info({ removed }, 'Retention cleanup finished'); })
+    .catch((error) => app.log.warn(error));
   void prune();
   const retention = setInterval(() => { void prune(); }, 3600_000);
   retention.unref();

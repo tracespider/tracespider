@@ -320,11 +320,17 @@ Common environment variables:
 | `TRACESPIDER_OIDC_ALLOWED_DOMAINS` / `_AUTO_CREATE` / `_DEFAULT_ROLE` | None / `true` when domains are set / `viewer` | Automatic sign-up rules |
 | `TRACESPIDER_OIDC_ROLE_CLAIM` / `_ROLE_MAP` | None | Sync roles from groups, e.g. `groups` and `admins=admin,devs=member` |
 | `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | Trust emails without `email_verified` (Entra ID and others) |
-| `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events; issues and hourly aggregates are kept |
+| `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events and Release Health sessions; issues are kept |
+| `TRACESPIDER_STATS_RETENTION_DAYS` | `90` | Days to keep hourly event counts, and the affected-user fingerprints of issues not seen in that time; never shorter than `TRACESPIDER_RETENTION_DAYS` |
+| `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` | `100` | Events per issue and hour stored in full before sampling starts; `0` stores every event |
 | `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | Gzipped source map directory in SQLite mode |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | Ingest limit per project per instance |
 | `TRACESPIDER_SESSIONS_PER_MINUTE` | `6000` | Release Health session limit per project per instance |
 | `TRACESPIDER_API_TOKEN` | None | Deprecated full-access Bearer token, kept only for older deployments; also accepted as the setup code |
+
+Busy issues don't store every event. Each issue stores its first `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` events of an hour in full. After that, the k-th event of the hour is stored with probability limit/k, so an issue with 40,000 events in an hour stores about 700 of them, spread over the hour. Every event is still counted in the issue's totals, hourly chart, affected users, and alerts, and the event that creates or reopens an issue is always stored.
+
+Retention cleanup runs at startup and then hourly, in batches of 2,000 rows, until nothing older than the cutoff remains.
 
 Postgres tables are created automatically. Later schema changes run in version order through the `schema_migrations` table, and an advisory lock serializes migrations when several instances start at once. Back up the database before upgrading. When the grouping algorithm changes, existing issues keep receiving their events: the first matching event moves an issue to its new fingerprint, so an upgrade does not reopen every active error as a new issue.
 
@@ -361,7 +367,7 @@ Webhook JSON requests carry `X-TraceSpider-Timestamp` and `X-TraceSpider-Signatu
 
 The design draws on proven features described in official documentation: [Sentry issue fingerprint grouping](https://docs.sentry.io/product/issues/issue-details/error-issues/), [Sentry breadcrumbs](https://docs.sentry.io/product/issues/issue-details/breadcrumbs/) and [source maps](https://docs.sentry.io/platforms/javascript/sourcemaps/), [Rollbar telemetry](https://docs.rollbar.com/docs/rollbarjs-telemetry) and [custom grouping](https://docs.rollbar.com/docs/custom-grouping), and [Bugsnag user impact](https://docs.bugsnag.com/platforms/javascript/automatically-captured-data/) and [error grouping](https://docs.bugsnag.com/product/error-grouping/).
 
-TraceSpider focuses on actionable errors and does not try to replace a full APM or logging platform. It stores raw event JSON, hourly aggregate buckets, and a small set of indexed fields. Writes use 25 ms / 200-event micro-batches with pre-aggregation for hot issues. Session replay, mobile dSYM/ProGuard, SAML single sign-on, OTLP Protobuf, conditional snooze, "resolved in next release", and manual issue merge/split are not in the current version. Redis/Kafka, ClickHouse, S3/R2, and Postgres partitioning are optional extensions for very large scale. They are not hidden dependencies of the default deployment, and TraceSpider makes no throughput promises it has not measured.
+TraceSpider focuses on actionable errors and does not try to replace a full APM or logging platform. It stores raw event JSON (a sample of it for busy issues), hourly aggregate buckets, and a small set of indexed fields. Writes use 25 ms / 200-event micro-batches with pre-aggregation for hot issues. Session replay, mobile dSYM/ProGuard, SAML single sign-on, OTLP Protobuf, conditional snooze, "resolved in next release", and manual issue merge/split are not in the current version. Redis/Kafka, ClickHouse, S3/R2, and Postgres partitioning are optional extensions for very large scale. They are not hidden dependencies of the default deployment, and TraceSpider makes no throughput promises it has not measured.
 
 ## Development and verification
 
@@ -371,6 +377,9 @@ Every code commit must update the `[Unreleased]` section of the root [CHANGELOG.
 npm run build
 npm test
 npm run bench   # Ingest throughput through the HTTP route, in process, on a temporary SQLite database
+
+# Run the server tests against Postgres; every test app gets its own schema in this database
+TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, and spike alerts. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation, but in environments without an external database, SQLite results should not be treated as Postgres integration testing.
+`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, and retention cleanup. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.

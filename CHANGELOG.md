@@ -33,6 +33,9 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Sentry envelopes and native ingest accept br and deflate compression in addition to gzip.
 - `TRACESPIDER_SESSIONS_PER_MINUTE` sets a separate rate limit for Release Health sessions (default 6000 per minute per project per instance).
 - `npm run bench` measures ingest throughput, and `npm test` now runs core, SDK, and server tests, including in CI.
+- `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` (default 100) sets how many events per issue and hour are stored in full before sampling starts; `0` stores every event.
+- `TRACESPIDER_STATS_RETENTION_DAYS` (default 90) sets how long hourly event counts are kept.
+- CI also runs the server tests against Postgres. Set `TRACESPIDER_TEST_DATABASE_URL` to do the same locally.
 
 ### Changed
 
@@ -45,7 +48,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Ingest now uses 25 ms / 200-event micro-batch transactions, pre-aggregation for hot issues, a project settings cache, and bounded queue backpressure.
 - Issue fingerprints are now scoped by environment, and common cross-browser null-reference error messages are normalized.
 - Affected user counts are updated incrementally in O(1), and events and internal entities use time-ordered UUIDv7 IDs.
-- Retention cleanup runs at startup and then in small hourly batches. Issues and hourly stats are kept after raw events expire.
+- Retention cleanup runs at startup and then hourly, in small batches, until the whole backlog is gone; before, it stopped after 200,000 events per hour. It also removes Release Health sessions older than `TRACESPIDER_RETENTION_DAYS`, hourly counts older than `TRACESPIDER_STATS_RETENTION_DAYS`, and the affected-user fingerprints of issues not seen in that time. Issues are kept.
 - All SQLite operations are serialized, prepared statements are cached, and WAL mode, NORMAL synchronous, and an in-memory cache are enabled.
 - The SDK uses gzip when available, and splits `sendBeacon` payloads by size when the browser page unloads.
 - Node.js request error handling can recover the scope from the request object, which lowers the risk of mixing up users when async context is lost.
@@ -58,6 +61,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - The crash-free session rate covers sessions started in the last 7 days.
 - When events cannot be stored, ingest answers `503` with `Retry-After` so SDKs retry, instead of `202` with the events listed as rejected.
 - The agent command examples pass `--permission-mode acceptEdits` so Claude Code can edit files when run non-interactively.
+- Busy issues store a sample of their events instead of every one: the first 100 per hour in full, then a shrinking random share. Counts, charts, affected users, and alerts still include every event. On a laptop, ingest for a single hot issue rose from about 13,000 to about 20,000 events per second.
 
 ### Deprecated
 
