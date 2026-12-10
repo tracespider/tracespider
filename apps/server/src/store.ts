@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { culprit, fingerprintEvent, issueTitle, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type WatchlightEvent } from '@watchlight/core';
+import { culprit, fingerprintEvent, issueTitle, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 
 export interface DbAdapter {
   kind: 'sqlite' | 'postgres';
@@ -53,7 +53,7 @@ export class Store {
     return rows.map(projectFrom);
   }
 
-  async ingest(projectId: string, event: WatchlightEvent): Promise<IngestResult> {
+  async ingest(projectId: string, event: TraceSpiderEvent): Promise<IngestResult> {
     const fingerprint = fingerprintEvent(event);
     const receivedAt = new Date().toISOString();
     return this.db.transaction(async () => {

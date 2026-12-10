@@ -21,7 +21,7 @@ export function formatAiContext(issue: Issue, event: StoredEvent): string {
   const exception = event.exception?.values.at(-1);
   const frames = exception?.stacktrace?.frames ?? [];
   const lines = [
-    `# Watchlight reproduction: ${issue.title}`,
+    `# TraceSpider reproduction: ${issue.title}`,
     '',
     '> Deterministic diagnostic context. Facts and hypotheses are separate; do not infer actions that are not listed.',
     '',

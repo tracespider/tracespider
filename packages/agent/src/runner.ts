@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { AgentRun, Issue } from '@watchlight/core';
+import type { AgentRun, Issue } from '@tracespider/core';
 
 const exec = promisify(execFile);
 export interface AgentConfig {
@@ -17,9 +17,9 @@ export interface AgentConfig {
 export interface AgentResult { branch: string; prUrl?: string; output: string }
 
 export async function runAgent(run: AgentRun, issue: Issue, context: string, config: AgentConfig): Promise<AgentResult> {
-  const root = await mkdtemp(join(tmpdir(), 'watchlight-agent-'));
+  const root = await mkdtemp(join(tmpdir(), 'tracespider-agent-'));
   const worktree = join(root, 'repo');
-  const branch = `watchlight/${issue.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
+  const branch = `tracespider/${issue.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
   const output: string[] = [];
   try {
     await git(config.targetRepo, ['rev-parse', '--git-dir']);
@@ -33,20 +33,20 @@ export async function runAgent(run: AgentRun, issue: Issue, context: string, con
     await git(config.targetRepo, ['worktree', 'add', '-b', branch, worktree, remoteBase]);
     const promptFile = join(root, 'prompt.md');
     const prBodyFile = join(root, 'pr-body.md');
-    await writeFile(promptFile, `# Fix Watchlight issue ${issue.id}\n\n${context}`, { mode: 0o600 });
-    output.push(await shell(config.command, worktree, config.timeoutMs ?? 600_000, { WATCHLIGHT_PROMPT_FILE: promptFile, WATCHLIGHT_ISSUE_ID: issue.id, WATCHLIGHT_EVENT_ID: run.event_id }));
+    await writeFile(promptFile, `# Fix TraceSpider issue ${issue.id}\n\n${context}`, { mode: 0o600 });
+    output.push(await shell(config.command, worktree, config.timeoutMs ?? 600_000, { TRACESPIDER_PROMPT_FILE: promptFile, TRACESPIDER_ISSUE_ID: issue.id, TRACESPIDER_EVENT_ID: run.event_id }));
     const diff = await git(worktree, ['diff', '--stat']);
     const untracked = await git(worktree, ['ls-files', '--others', '--exclude-standard']);
     if (!diff.trim() && !untracked.trim()) throw new Error('Agent completed without changing files; no PR was created.');
     if (config.verifyCommand) output.push(await shell(config.verifyCommand, worktree, config.timeoutMs ?? 600_000));
     else output.push('Verification command not configured. The PR must disclose this.');
     await git(worktree, ['add', '-A']);
-    await git(worktree, ['-c', 'user.name=Watchlight Agent', '-c', 'user.email=watchlight-agent@localhost', 'commit', '-m', `fix: resolve Watchlight issue ${issue.id.slice(0, 8)}`]);
-    await writeFile(prBodyFile, `## Watchlight issue\n\n${issue.id}\n\n## Agent verification\n\n\`\`\`text\n${output.join('\n').slice(-12_000)}\n\`\`\`\n\nGenerated from redacted error context. Review the diff and verification evidence before merging.\n`);
+    await git(worktree, ['-c', 'user.name=TraceSpider Agent', '-c', 'user.email=tracespider-agent@localhost', 'commit', '-m', `fix: resolve TraceSpider issue ${issue.id.slice(0, 8)}`]);
+    await writeFile(prBodyFile, `## TraceSpider issue\n\n${issue.id}\n\n## Agent verification\n\n\`\`\`text\n${output.join('\n').slice(-12_000)}\n\`\`\`\n\nGenerated from redacted error context. Review the diff and verification evidence before merging.\n`);
     let prUrl: string | undefined;
     if (config.mode !== 'branch') {
       await git(worktree, ['push', '-u', 'origin', branch]);
-      const args = ['pr', 'create', '--title', `Fix Watchlight issue ${issue.id.slice(0, 8)}`, '--body-file', prBodyFile, '--head', branch];
+      const args = ['pr', 'create', '--title', `Fix TraceSpider issue ${issue.id.slice(0, 8)}`, '--body-file', prBodyFile, '--head', branch];
       if (config.mode !== 'pr') args.push('--draft');
       const result = await exec('gh', args, { cwd: worktree, timeout: 120_000, maxBuffer: 1024 * 1024 });
       prUrl = result.stdout.trim().split('\n').find((line) => /^https:\/\/.*\/pull\/\d+/.test(line));

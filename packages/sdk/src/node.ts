@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { hostname, platform as osPlatform, release as osRelease, arch, totalmem } from 'node:os';
 import { BaseClient, type ClientOptions, type Scope } from './client.js';
-import { sanitizeUrl, type JsonObject } from '@watchlight/core';
+import { sanitizeUrl, type JsonObject } from '@tracespider/core';
 
 export interface NodeOptions extends ClientOptions {
   autoInstrument?: boolean;

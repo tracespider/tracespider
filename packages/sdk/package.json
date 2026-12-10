@@ -1,11 +1,26 @@
 {
-  "name": "@watchlight/sdk",
+  "name": "@tracespider/sdk",
   "version": "0.1.0",
+  "description": "Lightweight browser and Node.js SDK for TraceSpider error monitoring",
   "type": "module",
+  "types": "./dist/browser.d.ts",
   "exports": {
     ".": { "types": "./dist/browser.d.ts", "import": "./dist/browser.js" },
-    "./node": { "types": "./dist/node.d.ts", "import": "./dist/node.js" }
+    "./node": { "types": "./dist/node.d.ts", "import": "./dist/node.js" },
+    "./package.json": "./package.json"
   },
-  "dependencies": { "@watchlight/core": "0.1.0" },
-  "scripts": { "build": "tsc -p tsconfig.json" }
+  "files": ["dist", "src"],
+  "sideEffects": false,
+  "engines": { "node": ">=18.0.0" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
+  "repository": { "type": "git", "url": "git+https://github.com/tracespider/tracespider.git", "directory": "packages/sdk" },
+  "homepage": "https://github.com/tracespider/tracespider#readme",
+  "bugs": { "url": "https://github.com/tracespider/tracespider/issues" },
+  "dependencies": { "@tracespider/core": "0.1.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build"
+  },
+  "keywords": ["error-monitoring", "observability", "browser", "nodejs", "tracespider"],
+  "license": "MIT"
 }

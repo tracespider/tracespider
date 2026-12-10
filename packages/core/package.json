@@ -1,7 +1,24 @@
 {
-  "name": "@watchlight/core",
+  "name": "@tracespider/core",
   "version": "0.1.0",
+  "description": "Shared event protocol, sanitization, grouping and AI context utilities for TraceSpider",
   "type": "module",
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
-  "scripts": { "build": "tsc -p tsconfig.json" }
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "src"],
+  "sideEffects": false,
+  "engines": { "node": ">=18.0.0" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
+  "repository": { "type": "git", "url": "git+https://github.com/tracespider/tracespider.git", "directory": "packages/core" },
+  "homepage": "https://github.com/tracespider/tracespider#readme",
+  "bugs": { "url": "https://github.com/tracespider/tracespider/issues" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build"
+  },
+  "keywords": ["error-monitoring", "observability", "tracespider"],
+  "license": "MIT"
 }

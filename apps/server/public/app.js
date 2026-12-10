@@ -1,4 +1,4 @@
-const state = { token: sessionStorage.getItem('watchlight.token') || '', projects: [], project: null, status: 'unresolved', query: '', issue: null, events: [], view: 'issues' };
+const state = { token: sessionStorage.getItem('tracespider.token') || '', projects: [], project: null, status: 'unresolved', query: '', issue: null, events: [], view: 'issues' };
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 const time = (value) => new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
@@ -17,7 +17,7 @@ async function connect(token) {
   try {
     const data = await json('/projects');
     state.projects = data.projects;
-    sessionStorage.setItem('watchlight.token', token);
+    sessionStorage.setItem('tracespider.token', token);
     $('#auth').hidden = true; $('#app').hidden = false;
     state.project = state.projects[0] || null;
     renderProjects();
@@ -83,7 +83,7 @@ async function loadAgentRuns() {
 function showSetup() {
   state.view = 'setup'; $('#issues-view').hidden = true; $('#detail-view').hidden = true; $('#setup-view').hidden = false; $('#page-title').textContent = '接入与设置';
   if (!state.project) { $('#setup-view').innerHTML = '<div class="empty">先创建一个项目，获取 DSN。</div>'; return; }
-  $('#setup-view').innerHTML = `<div class="setup-grid"><section class="card"><h3>1. 浏览器接入</h3><pre class="code">npm install @watchlight/sdk\n\nimport { init } from '@watchlight/sdk';\ninit({\n  dsn: '${esc(dsn())}',\n  release: 'web@1.0.0',\n  environment: 'production'\n});</pre></section><section class="card"><h3>2. Node / Express 接入</h3><pre class="code">import { init, requestHandler, errorHandler }\n  from '@watchlight/sdk/node';\ninit({ dsn: process.env.WATCHLIGHT_DSN });\napp.use(requestHandler());\n// routes\napp.use(errorHandler());</pre></section><section class="card"><h3>当前 DSN</h3><p class="dsn">${esc(dsn())}</p><p class="issue-meta">DSN 只含公开写入密钥，不能读取事件。生产环境请限制允许来源。</p></section><section class="card"><h3>AI Agent</h3><p class="issue-meta">设置 WATCHLIGHT_AGENT_COMMAND、WATCHLIGHT_TARGET_REPO 和 WATCHLIGHT_VERIFY_COMMAND。每个 Issue 详情可复制 AI 日志或创建修复作业，默认生成草稿 PR。</p></section></div>`;
+  $('#setup-view').innerHTML = `<div class="setup-grid"><section class="card"><h3>1. 浏览器接入</h3><pre class="code">npm install @tracespider/sdk\n\nimport { init } from '@tracespider/sdk';\ninit({\n  dsn: '${esc(dsn())}',\n  release: 'web@1.0.0',\n  environment: 'production'\n});</pre></section><section class="card"><h3>2. Node / Express 接入</h3><pre class="code">import { init, requestHandler, errorHandler }\n  from '@tracespider/sdk/node';\ninit({ dsn: process.env.TRACESPIDER_DSN });\napp.use(requestHandler());\n// routes\napp.use(errorHandler());</pre></section><section class="card"><h3>当前 DSN</h3><p class="dsn">${esc(dsn())}</p><p class="issue-meta">DSN 只含公开写入密钥，不能读取事件。生产环境请限制允许来源。</p></section><section class="card"><h3>AI Agent</h3><p class="issue-meta">设置 TRACESPIDER_AGENT_COMMAND、TRACESPIDER_TARGET_REPO 和 TRACESPIDER_VERIFY_COMMAND。每个 Issue 详情可复制 AI 日志或创建修复作业，默认生成草稿 PR。</p></section></div>`;
 }
 function showView(view) { state.view = view; $('#issues-view').hidden = view !== 'issues'; $('#detail-view').hidden = true; $('#setup-view').hidden = view !== 'setup'; $('#page-title').textContent = view === 'setup' ? '接入与设置' : 'Issues'; }
 function toast(message) { $('#toast').textContent = message; $('#toast').classList.add('show'); setTimeout(() => $('#toast').classList.remove('show'), 3500); }
@@ -97,5 +97,5 @@ document.querySelectorAll('.nav').forEach((button) => { button.onclick = () => {
 $('#new-project').onclick = () => $('#project-dialog').showModal();
 $('#close-dialog').onclick = $('#cancel-project').onclick = () => $('#project-dialog').close();
 $('#project-form').onsubmit = async (event) => { event.preventDefault(); const data = new FormData(event.target); const origins = data.get('origins').split(',').map((item) => item.trim()).filter(Boolean); try { const result = await json('/projects', { method: 'POST', body: JSON.stringify({ name: data.get('name'), settings: { allowedOrigins: origins } }) }); state.projects.unshift(result.project); state.project = result.project; renderProjects(); $('#project-dialog').close(); event.target.reset(); showSetup(); toast('项目已创建'); } catch (error) { toast(error.message); } };
-$('#logout').onclick = () => { sessionStorage.removeItem('watchlight.token'); location.reload(); };
+$('#logout').onclick = () => { sessionStorage.removeItem('tracespider.token'); location.reload(); };
 if (state.token) connect(state.token);

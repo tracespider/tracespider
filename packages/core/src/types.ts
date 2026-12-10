@@ -30,7 +30,7 @@ export interface Breadcrumb {
   data?: JsonObject;
 }
 
-export interface WatchlightEvent {
+export interface TraceSpiderEvent {
   event_id: string;
   timestamp: string;
   platform: 'javascript' | 'node' | 'other';
@@ -92,7 +92,7 @@ export interface Issue {
   environment?: string;
 }
 
-export interface StoredEvent extends WatchlightEvent {
+export interface StoredEvent extends TraceSpiderEvent {
   project_id: string;
   issue_id: string;
   received_at: string;

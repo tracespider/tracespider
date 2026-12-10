@@ -1,4 +1,4 @@
-import type { ExceptionValue, StackFrame, WatchlightEvent } from './types.js';
+import type { ExceptionValue, StackFrame, TraceSpiderEvent } from './types.js';
 
 export function eventId(): string {
   const uuid = globalThis.crypto?.randomUUID?.() ??
@@ -61,7 +61,7 @@ function safeStringify(value: unknown): string {
   try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
 }
 
-export function fingerprintEvent(event: WatchlightEvent): string {
+export function fingerprintEvent(event: TraceSpiderEvent): string {
   if (event.fingerprint?.length) return hash(event.fingerprint.join('|'));
   const exception = event.exception?.values.at(-1);
   if (!exception) return hash(`${event.logger ?? 'default'}|${event.message ?? 'unknown'}`);
@@ -95,12 +95,12 @@ function hash(value: string): string {
   return `${part(first)}${part(second)}${part(first ^ second)}${part(Math.imul(first, second))}`;
 }
 
-export function issueTitle(event: WatchlightEvent): string {
+export function issueTitle(event: TraceSpiderEvent): string {
   const exception = event.exception?.values.at(-1);
   return (exception ? `${exception.type}: ${exception.value}` : event.message ?? 'Untitled event').slice(0, 512);
 }
 
-export function culprit(event: WatchlightEvent): string {
+export function culprit(event: TraceSpiderEvent): string {
   const exception = event.exception?.values.at(-1);
   const frames = exception?.stacktrace?.frames ?? [];
   const frame = frames.filter((item) => item.in_app).at(-1) ?? frames.at(-1);

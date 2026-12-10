@@ -1,5 +1,5 @@
 import { BaseClient, type ClientOptions, type Scope } from './client.js';
-import type { JsonObject } from '@watchlight/core';
+import type { JsonObject } from '@tracespider/core';
 
 export interface BrowserOptions extends ClientOptions { autoInstrument?: boolean }
 let defaultClient: BrowserClient | undefined;
@@ -125,15 +125,15 @@ function required(): BrowserClient { if (!defaultClient) throw new Error('Call i
 
 function sessionId(): string {
   try {
-    let id = sessionStorage.getItem('watchlight.session');
-    if (!id) { id = crypto.randomUUID(); sessionStorage.setItem('watchlight.session', id); }
+    let id = sessionStorage.getItem('tracespider.session');
+    if (!id) { id = crypto.randomUUID(); sessionStorage.setItem('tracespider.session', id); }
     return id;
   } catch { return 'unavailable'; }
 }
 
 function selector(element: Element): string {
   if (element.id) return `#${element.id}`;
-  const label = element.getAttribute('data-watchlight-label') ?? element.getAttribute('aria-label');
+  const label = element.getAttribute('data-tracespider-label') ?? element.getAttribute('aria-label');
   const name = element.tagName.toLowerCase();
   return `${name}${label ? `[label=${JSON.stringify(label)}]` : ''}`.slice(0, 256);
 }

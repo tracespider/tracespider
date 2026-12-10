@@ -1,13 +1,13 @@
-import { formatAiContext } from '@watchlight/core';
+import { formatAiContext } from '@tracespider/core';
 
 export { runAgent, type AgentConfig, type AgentResult } from './runner.js';
 import { runAgent, type AgentConfig } from './runner.js';
 
 export interface AgentStore {
-  claimAgentRun(): Promise<import('@watchlight/core').AgentRun | null>;
-  getProject(id: string): Promise<import('@watchlight/core').Project | null>;
-  getIssue(projectId: string, id: string): Promise<import('@watchlight/core').Issue | null>;
-  getEvent(projectId: string, issueId: string, eventId: string): Promise<import('@watchlight/core').StoredEvent | null>;
+  claimAgentRun(): Promise<import('@tracespider/core').AgentRun | null>;
+  getProject(id: string): Promise<import('@tracespider/core').Project | null>;
+  getIssue(projectId: string, id: string): Promise<import('@tracespider/core').Issue | null>;
+  getEvent(projectId: string, issueId: string, eventId: string): Promise<import('@tracespider/core').StoredEvent | null>;
   finishAgentRun(id: string, result: { status: 'succeeded' | 'failed'; branch?: string; pr_url?: string; error?: string; output?: string }): Promise<void>;
 }
 

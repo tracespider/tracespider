@@ -1,7 +1,7 @@
-import { init, addBreadcrumb, setUser, flush } from '@watchlight/sdk/node';
+import { init, addBreadcrumb, setUser, flush } from '@tracespider/sdk/node';
 
-const dsn = process.env.WATCHLIGHT_DSN;
-if (!dsn) throw new Error('Set WATCHLIGHT_DSN to the DSN shown in the Watchlight dashboard.');
+const dsn = process.env.TRACESPIDER_DSN;
+if (!dsn) throw new Error('Set TRACESPIDER_DSN to the DSN shown in the TraceSpider dashboard.');
 const client = init({ dsn, release: 'demo@1.0.0', environment: 'development', autoInstrument: false });
 setUser({ id: 'demo-user' });
 addBreadcrumb({ category: 'navigation', type: 'navigation', message: 'Opened /checkout', data: { url: 'https://shop.example.test/checkout' } });

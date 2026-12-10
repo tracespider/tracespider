@@ -9,7 +9,7 @@ export class PostgresAdapter implements DbAdapter {
   private clients = new AsyncLocalStorage<PoolClient>();
 
   constructor(connectionString: string) {
-    this.pool = new pg.Pool({ connectionString, max: Number(process.env.WATCHLIGHT_DB_POOL_SIZE ?? 10) });
+    this.pool = new pg.Pool({ connectionString, max: Number(process.env.TRACESPIDER_DB_POOL_SIZE ?? 10) });
   }
 
   async init(): Promise<void> {

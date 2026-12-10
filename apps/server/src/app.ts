@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { formatAiContext, sanitizeEvent, type Issue, type Project } from '@watchlight/core';
+import { formatAiContext, sanitizeEvent, type Issue, type Project } from '@tracespider/core';
 import { sendAlert } from './alerts.js';
 import { RateLimiter } from './rate-limit.js';
 import { symbolicateEvent } from './source-maps.js';
@@ -24,11 +24,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const store = options.store ?? createStore(options.databaseUrl);
   await store.init();
   app.store = store;
-  const apiToken = options.apiToken ?? process.env.WATCHLIGHT_API_TOKEN ?? 'watchlight-dev';
-  const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.WATCHLIGHT_INGEST_PER_MINUTE ?? 600));
+  const apiToken = options.apiToken ?? process.env.TRACESPIDER_API_TOKEN ?? 'tracespider-dev';
+  const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.TRACESPIDER_INGEST_PER_MINUTE ?? 600));
   const auth = async (request: FastifyRequest, reply: FastifyReply) => {
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
-    if (!safeEqual(token, apiToken)) return reply.code(401).send({ error: 'Unauthorized: use Authorization: Bearer WATCHLIGHT_API_TOKEN' });
+    if (!safeEqual(token, apiToken)) return reply.code(401).send({ error: 'Unauthorized: use Authorization: Bearer TRACESPIDER_API_TOKEN' });
   };
   const project = async (request: FastifyRequest, reply: FastifyReply): Promise<Project | undefined> => {
     const { projectId } = request.params as { projectId: string };
@@ -40,19 +40,19 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.addHook('onRequest', async (request, reply) => {
     if (request.url.includes('/events') && request.method !== 'GET') {
       reply.header('access-control-allow-origin', request.headers.origin ?? '*');
-      reply.header('access-control-allow-headers', 'content-type,x-watchlight-key');
+      reply.header('access-control-allow-headers', 'content-type,x-tracespider-key');
       reply.header('access-control-allow-methods', 'POST,OPTIONS');
       reply.header('vary', 'Origin');
     }
   });
 
-  app.get('/api/health', async () => ({ ok: true, service: 'watchlight', version: '0.1.0', database: store.db.kind, agent: options.agentEnabled ?? false }));
+  app.get('/api/health', async () => ({ ok: true, service: 'tracespider', version: '0.1.0', database: store.db.kind, agent: options.agentEnabled ?? false }));
   app.options('/api/v1/:projectId/events', async (_request, reply) => reply.code(204).send());
 
   app.post('/api/v1/:projectId/events', async (request, reply) => {
     const current = await project(request, reply);
     if (!current) return;
-    const key = request.headers['x-watchlight-key'] ?? (request.query as { public_key?: string }).public_key;
+    const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
     const origin = request.headers.origin;
     if (origin && current.settings.allowedOrigins?.length && !current.settings.allowedOrigins.includes('*') && !current.settings.allowedOrigins.includes(origin)) {
@@ -140,7 +140,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     return reply.code(201).send({ ok: true, release, name });
   });
   app.post('/api/v1/projects/:projectId/issues/:issueId/agent-runs', { preHandler: auth }, async (request, reply) => {
-    if (!options.agentEnabled) return reply.code(503).send({ error: 'Agent is disabled. Configure WATCHLIGHT_AGENT_COMMAND and WATCHLIGHT_TARGET_REPO.' });
+    if (!options.agentEnabled) return reply.code(503).send({ error: 'Agent is disabled. Configure TRACESPIDER_AGENT_COMMAND and TRACESPIDER_TARGET_REPO.' });
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.params as { issueId: string };
     const issue = await store.getIssue(current.id, issueId);

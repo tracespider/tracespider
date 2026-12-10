@@ -1,8 +1,8 @@
 import { originalPositionFor, sourceContentFor, TraceMap } from '@jridgewell/trace-mapping';
-import type { WatchlightEvent } from '@watchlight/core';
+import type { TraceSpiderEvent } from '@tracespider/core';
 import type { Store } from './store.js';
 
-export async function symbolicateEvent(event: WatchlightEvent, projectId: string, store: Store): Promise<void> {
+export async function symbolicateEvent(event: TraceSpiderEvent, projectId: string, store: Store): Promise<void> {
   if (event.platform !== 'javascript' || !event.release) return;
   for (const exception of event.exception?.values ?? []) {
     for (const frame of exception.stacktrace?.frames ?? []) {

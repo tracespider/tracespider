@@ -1,14 +1,15 @@
 {
-  "name": "@watchlight/server",
+  "name": "@tracespider/server",
   "version": "0.1.0",
+  "private": true,
   "type": "module",
   "exports": { ".": { "types": "./dist/app.d.ts", "import": "./dist/app.js" } },
-  "bin": { "watchlight": "./dist/index.js" },
+  "bin": { "tracespider": "./dist/index.js" },
   "dependencies": {
     "@fastify/static": "^11.0.0",
     "@jridgewell/trace-mapping": "^0.3.31",
-    "@watchlight/agent": "0.1.0",
-    "@watchlight/core": "0.1.0",
+    "@tracespider/agent": "0.1.0",
+    "@tracespider/core": "0.1.0",
     "fastify": "^5.6.1",
     "pg": "^8.16.3"
   },

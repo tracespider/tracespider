@@ -1,10 +1,10 @@
-import { eventId, type Level, type WatchlightEvent } from '@watchlight/core';
+import { eventId, type Level, type TraceSpiderEvent } from '@tracespider/core';
 
 const levels = new Set<Level>(['fatal', 'error', 'warning', 'info', 'debug']);
 
-export function parseEvent(input: unknown): WatchlightEvent {
+export function parseEvent(input: unknown): TraceSpiderEvent {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Event must be an object');
-  const value = input as Partial<WatchlightEvent>;
+  const value = input as Partial<TraceSpiderEvent>;
   const timestamp = value.timestamp ? new Date(value.timestamp) : new Date();
   if (Number.isNaN(timestamp.getTime())) throw new Error('Invalid event timestamp');
   if (!value.exception && !value.message) throw new Error('Event requires exception or message');
@@ -23,7 +23,7 @@ export function parseEvent(input: unknown): WatchlightEvent {
     user: value.user,
     exception: value.exception,
     message: value.message ? String(value.message).slice(0, 4096) : undefined,
-  } as WatchlightEvent;
+  } as TraceSpiderEvent;
 }
 
 function object(value: unknown): Record<string, never> {

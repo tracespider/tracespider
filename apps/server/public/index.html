@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Watchlight · Error intelligence</title>
+  <title>TraceSpider · Error intelligence</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div class="shell">
     <aside>
-      <a class="brand" href="/"><span class="mark">W</span><span>watchlight<small>ERROR INTELLIGENCE</small></span></a>
+      <a class="brand" href="/"><span class="mark">T</span><span>TraceSpider<small>ERROR INTELLIGENCE</small></span></a>
       <nav>
         <button class="nav active" data-view="issues">Issues <span id="nav-count"></span></button>
         <button class="nav" data-view="setup">接入与设置</button>
@@ -23,8 +23,8 @@
         <div class="header-actions"><select id="project-select" aria-label="选择项目"></select><button id="new-project" class="secondary">新建项目</button><button id="logout" class="icon-button" title="退出">退出</button></div>
       </header>
       <section id="auth" class="auth-card">
-        <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>进入你的监控空间</h2><p>输入服务端 <code>WATCHLIGHT_API_TOKEN</code>。令牌只保存在当前标签页。</p>
-        <form id="auth-form"><input id="token" type="password" value="watchlight-dev" autocomplete="off" required><button>连接</button></form>
+        <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>进入你的监控空间</h2><p>输入服务端 <code>TRACESPIDER_API_TOKEN</code>。令牌只保存在当前标签页。</p>
+        <form id="auth-form"><input id="token" type="password" value="tracespider-dev" autocomplete="off" required><button>连接</button></form>
         <p id="auth-error" class="error-text"></p>
       </section>
       <section id="app" hidden>

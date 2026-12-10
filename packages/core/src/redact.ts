@@ -1,4 +1,4 @@
-import type { JsonObject, WatchlightEvent } from './types.js';
+import type { JsonObject, TraceSpiderEvent } from './types.js';
 
 export const DEFAULT_DENY_KEYS = [
   'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'password', 'passwd',
@@ -44,8 +44,8 @@ export function sanitizeUrl(value: string): string {
   }
 }
 
-export function sanitizeEvent(event: WatchlightEvent, denyKeys?: string[]): WatchlightEvent {
-  const clean = redact(event, denyKeys) as WatchlightEvent;
+export function sanitizeEvent(event: TraceSpiderEvent, denyKeys?: string[]): TraceSpiderEvent {
+  const clean = redact(event, denyKeys) as TraceSpiderEvent;
   if (clean.request?.url) clean.request.url = sanitizeUrl(clean.request.url);
   if (clean.request?.query_string && typeof clean.request.query_string === 'string') {
     clean.request.query_string = sanitizeUrl(`http://query.local/?${clean.request.query_string}`).replace(/^\/\?/, '');

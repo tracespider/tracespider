@@ -1,13 +1,13 @@
-import { eventId, normalizeException, sanitizeEvent, type Breadcrumb, type JsonObject, type Level, type WatchlightEvent } from '@watchlight/core';
+import { eventId, normalizeException, sanitizeEvent, type Breadcrumb, type JsonObject, type Level, type TraceSpiderEvent } from '@tracespider/core';
 
 export interface Dsn { endpoint: string; publicKey: string; projectId: string }
-export interface Transport { send(events: WatchlightEvent[], dsn: Dsn): Promise<void> }
+export interface Transport { send(events: TraceSpiderEvent[], dsn: Dsn): Promise<void> }
 export interface Scope {
-  user?: WatchlightEvent['user'];
+  user?: TraceSpiderEvent['user'];
   tags: Record<string, string>;
   contexts: Record<string, JsonObject>;
   extra?: JsonObject;
-  request?: WatchlightEvent['request'];
+  request?: TraceSpiderEvent['request'];
   breadcrumbs: Breadcrumb[];
 }
 export interface ClientOptions {
@@ -20,7 +20,7 @@ export interface ClientOptions {
   enabled?: boolean;
   debug?: boolean;
   denyKeys?: string[];
-  beforeSend?: (event: WatchlightEvent) => WatchlightEvent | null | Promise<WatchlightEvent | null>;
+  beforeSend?: (event: TraceSpiderEvent) => TraceSpiderEvent | null | Promise<TraceSpiderEvent | null>;
   transport?: Transport;
 }
 
@@ -35,11 +35,11 @@ export const fetchTransport: Transport = {
   async send(events, dsn) {
     const response = await fetch(dsn.endpoint, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-watchlight-key': dsn.publicKey },
+      headers: { 'content-type': 'application/json', 'x-tracespider-key': dsn.publicKey },
       body: JSON.stringify({ events }),
       keepalive: true,
     });
-    if (!response.ok) throw new Error(`Watchlight ingest failed: ${response.status}`);
+    if (!response.ok) throw new Error(`TraceSpider ingest failed: ${response.status}`);
   },
 };
 
@@ -47,7 +47,7 @@ export abstract class BaseClient {
   readonly options: ClientOptions;
   readonly dsn: Dsn;
   protected scope: Scope = { tags: {}, contexts: {}, breadcrumbs: [] };
-  protected queue: WatchlightEvent[] = [];
+  protected queue: TraceSpiderEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private flushing?: Promise<void>;
   private transport: Transport;
@@ -58,15 +58,15 @@ export abstract class BaseClient {
     this.transport = options.transport ?? fetchTransport;
   }
 
-  abstract platform(): WatchlightEvent['platform'];
+  abstract platform(): TraceSpiderEvent['platform'];
   protected abstract runtimeContexts(): Record<string, JsonObject>;
   protected currentScope(): Scope { return this.scope; }
 
-  setUser(user: WatchlightEvent['user']): void { this.currentScope().user = user; }
+  setUser(user: TraceSpiderEvent['user']): void { this.currentScope().user = user; }
   setTag(key: string, value: string): void { this.currentScope().tags[key] = value; }
   setContext(key: string, value: JsonObject): void { this.currentScope().contexts[key] = value; }
   setExtra(value: JsonObject): void { this.currentScope().extra = value; }
-  setRequest(request: WatchlightEvent['request']): void { this.currentScope().request = request; }
+  setRequest(request: TraceSpiderEvent['request']): void { this.currentScope().request = request; }
 
   addBreadcrumb(crumb: Partial<Breadcrumb> & Pick<Breadcrumb, 'message' | 'category'>): void {
     const breadcrumbs = this.currentScope().breadcrumbs;
@@ -83,17 +83,17 @@ export abstract class BaseClient {
     return this.capture({ message, level });
   }
 
-  capture(partial: Partial<WatchlightEvent>): string {
+  capture(partial: Partial<TraceSpiderEvent>): string {
     const id = partial.event_id ?? eventId();
     if (this.options.enabled === false || Math.random() >= (this.options.sampleRate ?? 1)) return id;
     const scope = this.currentScope();
-    const event: WatchlightEvent = {
+    const event: TraceSpiderEvent = {
       timestamp: new Date().toISOString(),
       platform: this.platform(),
       level: 'error',
       environment: this.options.environment ?? 'production',
       release: this.options.release,
-      sdk: { name: '@watchlight/sdk', version: '0.1.0' },
+      sdk: { name: '@tracespider/sdk', version: '0.1.0' },
       trace_id: eventId(),
       ...scope,
       contexts: { ...this.runtimeContexts(), ...scope.contexts },
@@ -106,9 +106,9 @@ export abstract class BaseClient {
     return id;
   }
 
-  private async prepareAndQueue(input: WatchlightEvent): Promise<void> {
+  private async prepareAndQueue(input: TraceSpiderEvent): Promise<void> {
     try {
-      let event: WatchlightEvent | null = sanitizeEvent(input, this.options.denyKeys);
+      let event: TraceSpiderEvent | null = sanitizeEvent(input, this.options.denyKeys);
       if (this.options.beforeSend) event = await this.options.beforeSend(event);
       if (!event) return;
       this.queue.push(event);
@@ -145,6 +145,6 @@ export abstract class BaseClient {
   }
 
   protected log(error: unknown): void {
-    if (this.options.debug) console.warn('[watchlight]', error);
+    if (this.options.debug) console.warn('[tracespider]', error);
   }
 }
