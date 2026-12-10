@@ -90,7 +90,8 @@ describe('retention', () => {
       await store.recordSession(project.id, { session_id: 'new', release: '1.0', environment: 'production', started_at: new Date(now - DAY).toISOString() });
 
       const removed = await store.prune(new Date(now - 30 * DAY).toISOString(), new Date(now - 90 * DAY).toISOString());
-      assert.deepEqual(removed, { events: 2, sessions: 1, hourlyStats: 1, issueUsers: 1 });
+      // The stale issue's tags (level and environment) go with its user fingerprints.
+      assert.deepEqual(removed, { events: 2, sessions: 1, hourlyStats: 1, issueUsers: 1, issueTags: 2 });
       assert.equal(await count('SELECT COUNT(*) n FROM events'), 1);
       assert.equal(await count('SELECT COUNT(*) n FROM sessions'), 1);
       // Issues and their totals stay; only the hourly buckets older than the stats cutoff go.

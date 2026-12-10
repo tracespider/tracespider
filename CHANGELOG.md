@@ -36,6 +36,9 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` (default 100) sets how many events per issue and hour are stored in full before sampling starts; `0` stores every event.
 - `TRACESPIDER_STATS_RETENTION_DAYS` (default 90) sets how long hourly event counts are kept.
 - CI also runs the server tests against Postgres. Set `TRACESPIDER_TEST_DATABASE_URL` to do the same locally.
+- Issue search syntax: `is:`, `level:`, `environment:`, `release:`, `first-release:`, `events:>N`, `users:>N`, `age:-24h`, `lastSeen:+7d`, and any tag as `key:value`, with `!` negation, `*` wildcards, and quoted values. Issues can also be sorted by last seen, first seen, events, or users.
+- Every event is tagged with its browser, OS, device type, URL route, transaction, release, environment, level, handled state, runtime, server, and custom tags. `GET .../issues/:issueId/tags` returns the most common values of each tag, and `GET .../issues/:issueId/stats` returns the issue's events per hour.
+- MCP: `list_unresolved_issues` accepts a search `query` and `sort`, and the new `get_issue_tags` tool returns an issue's tag breakdown.
 
 ### Changed
 
@@ -61,6 +64,8 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - The crash-free session rate covers sessions started in the last 7 days.
 - When events cannot be stored, ingest answers `503` with `Retry-After` so SDKs retry, instead of `202` with the events listed as rejected.
 - The agent command examples pass `--permission-mode acceptEdits` so Claude Code can edit files when run non-interactively.
+- The server parses user agents: `contexts.browser.name` becomes the browser name (such as `Chrome`) with its `version`, the original string moves to `contexts.browser.user_agent`, and the OS is filled in when the SDK didn't send one. For server-side events, the client's system goes to `contexts.client_os`.
+- Free-text issue search matches each word separately, and `%` and `_` are no longer treated as wildcards.
 - Busy issues store a sample of their events instead of every one: the first 100 per hour in full, then a shrinking random share. Counts, charts, affected users, and alerts still include every event. On a laptop, ingest for a single hot issue rose from about 13,000 to about 20,000 events per second.
 
 ### Deprecated

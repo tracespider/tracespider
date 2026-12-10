@@ -129,9 +129,17 @@ export interface StoredEvent extends TraceSpiderEvent {
   received_at: string;
 }
 
+export type IssueSort = 'last_seen' | 'first_seen' | 'events' | 'users';
+
 export interface IssueFilters {
   status?: 'unresolved' | 'resolved' | 'ignored' | 'all';
+  /**
+   * Free text plus filters such as `is:unresolved level:error browser.name:Safari release:1.4 events:>100 age:-24h`.
+   * An `is:` filter takes precedence over `status`.
+   */
   query?: string;
+  /** Newest activity first by default. */
+  sort?: IssueSort;
   release?: string;
   environment?: string;
   limit?: number;

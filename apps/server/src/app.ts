@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { formatAiContext, sanitizeEvent, type Issue, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { formatAiContext, sanitizeEvent, type Issue, type IssueSort, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
 import { SecretBox } from './auth/crypto.js';
@@ -18,9 +18,11 @@ import { createMailerFromEnv, type Mailer } from './mailer.js';
 import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
 import { RateLimiter } from './rate-limit.js';
+import { SearchError } from './search.js';
 import { parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
 import { createStore, type IngestResult, type Store } from './storage.js';
+import { enrichEvent } from './tags.js';
 import { parseEvent } from './validation.js';
 
 export interface AppOptions {
@@ -152,6 +154,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   /** Symbolicates and stores the events of one request in a single queue batch, then evaluates alerts. */
   const ingestEvents = async (current: Project, events: TraceSpiderEvent[], request: FastifyRequest): Promise<IngestResult[]> => {
     if (!events.length) return [];
+    for (const event of events) enrichEvent(event);
     await Promise.all(events.map((event) => symbolicator.symbolicate(event, current.id)));
     const results = await ingestQueue.enqueueMany(current.id, events);
     for (const [index, result] of results.entries()) await afterIngest(current, events[index], result, request);
@@ -319,9 +322,14 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
   app.get('/api/v1/projects/:projectId/issues', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
-    const query = request.query as { status?: Issue['status'] | 'all'; query?: string; release?: string; environment?: string; limit?: string; offset?: string };
-    const issues = await store.listIssues(current.id, { ...query, limit: Number(query.limit ?? 50), offset: Number(query.offset ?? 0) });
-    return { issues };
+    const query = request.query as { status?: Issue['status'] | 'all'; query?: string; release?: string; environment?: string; sort?: IssueSort; limit?: string; offset?: string };
+    if (query.sort && !ISSUE_SORTS.includes(query.sort)) return reply.code(400).send({ error: `sort must be one of ${ISSUE_SORTS.join(', ')}` });
+    try {
+      return { issues: await store.listIssues(current.id, { ...query, limit: Number(query.limit ?? 50), offset: Number(query.offset ?? 0) }) };
+    } catch (error) {
+      if (error instanceof SearchError) return reply.code(400).send({ error: error.message, code: 'invalid_search' });
+      throw error;
+    }
   });
   app.get('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
@@ -329,6 +337,19 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
     return { issue, events: await store.listEvents(current.id, issueId) };
+  });
+  app.get('/api/v1/projects/:projectId/issues/:issueId/tags', { preHandler: auth.require('issue:read') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const { issueId } = request.params as { issueId: string };
+    if (!await store.getIssue(current.id, issueId)) return reply.code(404).send({ error: 'Issue not found' });
+    return { tags: await store.issueTags(current.id, issueId) };
+  });
+  app.get('/api/v1/projects/:projectId/issues/:issueId/stats', { preHandler: auth.require('issue:read') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const { issueId } = request.params as { issueId: string };
+    const hours = Math.max(1, Math.min(Number((request.query as { hours?: string }).hours) || 168, 24 * 90));
+    if (!await store.getIssue(current.id, issueId)) return reply.code(404).send({ error: 'Issue not found' });
+    return { series: await store.issueSeries(current.id, issueId, new Date(Date.now() - hours * 3600_000).toISOString()) };
   });
   app.patch('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
@@ -413,6 +434,7 @@ function dsn(request: FastifyRequest, project: Project, publicUrl?: string): str
 }
 
 const SPIKE_THRESHOLDS = [10, 50, 100, 500, 1000];
+const ISSUE_SORTS: IssueSort[] = ['last_seen', 'first_seen', 'events', 'users'];
 
 /** Decompresses a request body. gzip, br (used by some Sentry SDKs), and deflate are supported. */
 function decodeBody(body: string | Buffer, encoding: string | undefined, maxOutputLength: number): Buffer {

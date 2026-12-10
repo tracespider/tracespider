@@ -80,6 +80,20 @@ const migrations: Migration[] = [
     // Crash-free rates only look at recent sessions.
     statements: ['CREATE INDEX IF NOT EXISTS sessions_project_started ON sessions(project_id,started_at)'],
   },
+  {
+    id: 6,
+    name: 'issue_tags',
+    // Per-issue tag value counts for search and facets.
+    statements: [
+      `CREATE TABLE IF NOT EXISTS issue_tags (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        tag_key TEXT NOT NULL,tag_value TEXT NOT NULL,times_seen INTEGER NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,
+        PRIMARY KEY(issue_id,tag_key,tag_value)
+      )`,
+      'CREATE INDEX IF NOT EXISTS issue_tags_lookup ON issue_tags(project_id,tag_key,tag_value)',
+      'CREATE INDEX IF NOT EXISTS issue_tags_seen ON issue_tags(project_id,last_seen)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

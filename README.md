@@ -6,7 +6,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 
 - **Complete capture**: Browser global errors, unhandled promise rejections, and Node exceptions; `Error.cause` chains, raw and source-mapped stack traces, user, session, trace, request, and custom tags/contexts/extra.
 - **Path to the error**: Semantic clicks, SPA/browser navigation, Fetch/XHR status, duration, and error response summaries, console and custom breadcrumbs; React/Vue component context, Node local source and outgoing requests, and W3C `traceparent` correlation between frontend and backend.
-- **Noise reduction and diagnosis**: Environment-scoped fingerprints that survive new deploys (build hashes, script hosts, and minified function names are ignored), cross-browser message normalization, custom fingerprints, client-side limits for error loops, affected user counts, inbound noise filters, release tracking, automatic reopening of resolved issues on regression, search, and status filters.
+- **Noise reduction and diagnosis**: Environment-scoped fingerprints that survive new deploys (build hashes, script hosts, and minified function names are ignored), cross-browser message normalization, custom fingerprints, client-side limits for error loops, affected user counts, inbound noise filters, release tracking, automatic reopening of resolved issues on regression, a search syntax with tag filters such as `browser.name:Safari release:1.4 events:>100`, per-issue tag breakdowns, and sorting.
 - **Production debugging**: Source map resolution by path or Debug ID, LRU cache, 5 lines of source before and after each frame, signed webhooks, and Release Health crash-free session rate.
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
@@ -93,6 +93,23 @@ The artifact name must match the minified script's file name with `.map` appende
 
 **Debug IDs** make resolution independent of CDN paths and release names. If your build injects debug IDs into each bundle and its map (for example with `sentry-cli sourcemaps inject`), upload the maps as usual: the server reads the `debug_id` field from each map. The browser SDK finds the injected IDs and reports one per script in `debug_meta.images`, and the server resolves every frame with the map of its own file, falling back to the release and path when no map matches. Events from Sentry SDKs carry the same `debug_meta`. The older event-level `debug_id` field is deprecated; the server only uses it when every frame comes from the same file.
 
+## Issue search
+
+The search box, `GET /api/v1/projects/:id/issues?query=...`, and the MCP `list_unresolved_issues` tool share one syntax. Filters combine with AND; words without a key match the issue title and culprit.
+
+| Filter | Matches |
+|---|---|
+| `is:unresolved`, `is:resolved`, `is:ignored`, `is:all` | Issue status; overrides the `status` parameter |
+| `level:error`, `environment:production` (or `env:`) | The issue's level and environment |
+| `release:web@1.4` | Issues with events in that release; `first-release:` matches the release where the issue first appeared |
+| `events:>100`, `users:>=10` | Event count and affected users; also `<`, `<=`, and an exact number |
+| `age:-24h`, `lastSeen:+7d` | First seen within the last 24 hours, last seen more than 7 days ago; units `m`, `h`, `d`, `w` |
+| Any other `key:value` | Issues with an event carrying that tag |
+
+`!` negates a filter (`!browser.name:Safari`), `*` is a wildcard in tag values (`url:*/checkout/*`), and quotes keep spaces (`release:"web 1.4"`). `sort=last_seen|first_seen|events|users` sets the order.
+
+The server derives these tags from every event: `browser` (`Chrome 126`), `browser.name`, `os` (`iOS 17`), `os.name`, `device` (`mobile`, `tablet`, `desktop`, or `bot`), `url` (without the query string, ID-like path segments replaced by `:id`), `transaction`, `release`, `environment`, `level`, `handled`, `mechanism`, `runtime`, and `server_name`. Custom tags set with `setTag` are added too, up to 50 per event, when their key is made of letters, digits, and `._:-`. Browser and OS come from the user agent, which the server parses so raw user agent strings don't end up as browser names. An issue's detail page and `GET .../issues/:issueId/tags` show the most common values of each tag, which is often the quickest way to see that an error only happens on one browser, release, or page.
+
 ## AI agent → draft PR
 
 1. Prepare a local clone of the target GitHub repository, install and sign in to `gh`, and make sure your coding agent CLI supports non-interactive runs.
@@ -124,7 +141,7 @@ The agent command is a trusted local command granted by an administrator, and it
 
 ## MCP
 
-The server exposes `POST /api/mcp` (Bearer API token). Tools include `list_unresolved_issues`, `get_reproduction_pack` (requires `issue:read`), `mark_issue_resolved` (`issue:write`), and `trigger_autofix` (`agent:run`). `tools/list` returns only the tools the token is allowed to call. For read-only triage, grant only `issue:read`. Configure it in any client that supports Streamable HTTP MCP:
+The server exposes `POST /api/mcp` (Bearer API token). Tools include `list_unresolved_issues` (takes an optional `query` in the [issue search](#issue-search) syntax and a `sort`), `get_issue_tags`, `get_reproduction_pack` (these three require `issue:read`), `mark_issue_resolved` (`issue:write`), and `trigger_autofix` (`agent:run`). `tools/list` returns only the tools the token is allowed to call. For read-only triage, grant only `issue:read`. Configure it in any client that supports Streamable HTTP MCP:
 
 ```json
 {
@@ -354,8 +371,10 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `POST /api/mcp`: MCP Streamable HTTP JSON-RPC.
 - `GET/POST /api/v1/projects`, `PATCH /api/v1/projects/:id`: Project management.
 - `GET /api/v1/projects/:id/stats`: Summary metrics.
-- `GET /api/v1/projects/:id/issues?status=unresolved&query=foo`: Issue search.
+- `GET /api/v1/projects/:id/issues?status=unresolved&query=foo&sort=events`: Issue search; see [Issue search](#issue-search). An invalid search answers `400` with `code: "invalid_search"`.
 - `GET/PATCH /api/v1/projects/:id/issues/:issueId`: Issue details and status.
+- `GET .../issues/:issueId/tags`: The 10 most common values of each tag, with each tag's total and number of distinct values.
+- `GET .../issues/:issueId/stats?hours=168`: The issue's events per hour (up to 90 days).
 - `GET .../issues/:issueId/events/:eventId/ai`: AI Markdown; `?format=json` returns the structured event.
 - `PUT /api/v1/artifacts/:projectId/:release/:name`: Upload a source map; the name may include nested paths.
 - `POST .../issues/:issueId/agent-runs`, `GET .../agent-runs`: Agent jobs.

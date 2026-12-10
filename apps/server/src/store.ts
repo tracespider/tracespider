@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import { migrate } from './migrations.js';
+import { likePattern, parseIssueQuery } from './search.js';
+import { eventTags } from './tags.js';
 
 export interface DbAdapter {
   kind: 'sqlite' | 'postgres';
@@ -133,7 +135,9 @@ export class Store {
         groups.set(fingerprint, group);
       });
 
-      for (const [fingerprint, group] of groups) {
+      const tagCounts = new Map<string, TagCount>();
+      // A fixed order keeps concurrent Postgres transactions from locking the same issues in opposite orders.
+      for (const [fingerprint, group] of [...groups].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
         let existing = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
         if (!existing[0]) {
           // Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint.
@@ -200,7 +204,9 @@ export class Store {
         for (const [bucket, count] of hourly) {
           await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES (?,?,?,?) ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`, [projectId, issueId, bucket, count]);
         }
+        collectTags(tagCounts, issueId, group.map(({ event }) => event));
       }
+      await this.writeTags(projectId, tagCounts);
       return results;
     });
   }
@@ -215,16 +221,67 @@ export class Store {
     return this.getIssue(projectId, id);
   }
 
+  /** Lists issues matching the filters; `filters.query` uses the search syntax of parseIssueQuery. Throws SearchError for invalid searches. */
   async listIssues(projectId: string, filters: IssueFilters = {}): Promise<Issue[]> {
+    const parsed = parseIssueQuery(filters.query ?? '');
     const where = ['project_id=?'];
     const params: unknown[] = [projectId];
-    if (filters.status && filters.status !== 'all') { where.push('status=?'); params.push(filters.status); }
+    const status = parsed.status ?? filters.status;
+    if (status && status !== 'all') { where.push('status=?'); params.push(status); }
     if (filters.release) { where.push('last_release=?'); params.push(filters.release); }
     if (filters.environment) { where.push('environment=?'); params.push(filters.environment); }
-    if (filters.query) { where.push('(LOWER(title) LIKE ? OR LOWER(culprit) LIKE ?)'); const query = `%${filters.query.toLowerCase()}%`; params.push(query, query); }
-    params.push(Math.min(filters.limit ?? 50, 200), filters.offset ?? 0);
-    const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE ${where.join(' AND ')} ORDER BY last_seen DESC LIMIT ? OFFSET ?`, params);
+    for (const text of parsed.text) {
+      where.push(`(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(culprit) LIKE ? ESCAPE '\\')`);
+      const pattern = `%${likePattern(text.toLowerCase())}%`;
+      params.push(pattern, pattern);
+    }
+    for (const condition of parsed.conditions) {
+      if (condition.kind === 'column') { where.push(`${condition.negate ? 'NOT ' : ''}COALESCE(${condition.column},'')=?`); params.push(condition.value); }
+      else if (condition.kind === 'number') { where.push(`${condition.column}${condition.op}?`); params.push(condition.value); }
+      else if (condition.kind === 'time') { where.push(`${condition.column}${condition.op}?`); params.push(condition.value); }
+      else {
+        const wildcard = condition.value.includes('*');
+        where.push(`${condition.negate ? 'NOT ' : ''}EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=issues.id AND t.tag_key=? AND t.tag_value ${wildcard ? `LIKE ? ESCAPE '\\'` : '=?'})`);
+        params.push(condition.key, wildcard ? likePattern(condition.value) : condition.value);
+      }
+    }
+    const order = ISSUE_ORDER[filters.sort ?? 'last_seen'] ?? ISSUE_ORDER.last_seen;
+    params.push(Math.max(1, Math.min(filters.limit || 50, 200)), Math.max(0, filters.offset || 0));
+    const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM issues WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`, params);
     return rows.map(issueFrom);
+  }
+
+  /** Tag value counts of one issue: the most common values of each key, with each key's total. */
+  async issueTags(projectId: string, issueId: string, valuesPerKey = 10): Promise<IssueTag[]> {
+    const rows = await this.db.query<{ tag_key: string; tag_value: string; times_seen: number; first_seen: string; last_seen: string }>('SELECT tag_key,tag_value,times_seen,first_seen,last_seen FROM issue_tags WHERE project_id=? AND issue_id=? ORDER BY tag_key,times_seen DESC,tag_value', [projectId, issueId]);
+    const tags = new Map<string, IssueTag>();
+    for (const row of rows) {
+      const tag = tags.get(row.tag_key) ?? { key: row.tag_key, total: 0, distinct: 0, values: [] };
+      tag.total += Number(row.times_seen);
+      tag.distinct++;
+      if (tag.values.length < valuesPerKey) tag.values.push({ value: row.tag_value, count: Number(row.times_seen), first_seen: row.first_seen, last_seen: row.last_seen });
+      tags.set(row.tag_key, tag);
+    }
+    return [...tags.values()].sort((a, b) => (TAG_ORDER.get(a.key) ?? 99) - (TAG_ORDER.get(b.key) ?? 99) || a.key.localeCompare(b.key));
+  }
+
+  /** Events per hour of one issue since `since` (an ISO time). */
+  async issueSeries(projectId: string, issueId: string, since: string): Promise<Array<{ bucket: string; count: number }>> {
+    const rows = await this.db.query<{ bucket: string; count: number }>('SELECT hour_bucket bucket,event_count count FROM issue_hourly_stats WHERE project_id=? AND issue_id=? AND hour_bucket>=? ORDER BY hour_bucket', [projectId, issueId, since.slice(0, 13)]);
+    return rows.map((row) => ({ bucket: row.bucket, count: Number(row.count) }));
+  }
+
+  /** Adds one batch's tag values to the issues' counts in a few multi-row upserts. */
+  private async writeTags(projectId: string, counts: Map<string, TagCount>): Promise<void> {
+    const rows = [...counts.values()].sort((a, b) => a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0);
+    for (let start = 0; start < rows.length; start += 200) {
+      const chunk = rows.slice(start, start + 200);
+      await this.db.query(`INSERT INTO issue_tags (project_id,issue_id,tag_key,tag_value,times_seen,first_seen,last_seen) VALUES ${chunk.map(() => '(?,?,?,?,?,?,?)').join(',')}
+        ON CONFLICT(issue_id,tag_key,tag_value) DO UPDATE SET times_seen=issue_tags.times_seen+excluded.times_seen,
+        first_seen=CASE WHEN excluded.first_seen<issue_tags.first_seen THEN excluded.first_seen ELSE issue_tags.first_seen END,
+        last_seen=CASE WHEN excluded.last_seen>issue_tags.last_seen THEN excluded.last_seen ELSE issue_tags.last_seen END`,
+      chunk.flatMap((row) => [projectId, row.issueId, row.key, row.value, row.count, row.first, row.last]));
+    }
   }
 
   async listEvents(projectId: string, issueId: string, limit = 20): Promise<StoredEvent[]> {
@@ -336,11 +393,12 @@ export class Store {
   }
 
   private async pruneAll(eventsBefore: string, statsBefore: string): Promise<PruneResult> {
-    const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0 };
+    const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0, issueTags: 0 };
     result.events = await this.deleteInBatches('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000) RETURNING id', [eventsBefore]);
     for (const { id } of await this.db.query<{ id: string }>('SELECT id FROM projects')) {
       result.sessions += await this.deleteInBatches('DELETE FROM sessions WHERE project_id=? AND session_id IN (SELECT session_id FROM sessions WHERE project_id=? AND started_at<? LIMIT 2000) RETURNING session_id', [id, id, eventsBefore]);
       result.hourlyStats += await this.deleteInBatches('DELETE FROM issue_hourly_stats WHERE project_id=? AND (issue_id,hour_bucket) IN (SELECT issue_id,hour_bucket FROM issue_hourly_stats WHERE project_id=? AND hour_bucket<? LIMIT 2000) RETURNING hour_bucket', [id, id, statsBefore.slice(0, 13)]);
+      result.issueTags += await this.deleteInBatches('DELETE FROM issue_tags WHERE (issue_id,tag_key,tag_value) IN (SELECT issue_id,tag_key,tag_value FROM issue_tags WHERE project_id=? AND last_seen<? LIMIT 2000) RETURNING tag_key', [id, statsBefore]);
       result.issueUsers += await this.deleteInBatches('DELETE FROM issue_users WHERE (issue_id,user_hash) IN (SELECT issue_id,user_hash FROM issue_users WHERE issue_id IN (SELECT id FROM issues WHERE project_id=? AND last_seen<?) LIMIT 2000) RETURNING user_hash', [id, statsBefore]);
     }
     return result;
@@ -357,7 +415,29 @@ export class Store {
   }
 }
 
-export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number }
+interface TagCount { issueId: string; key: string; value: string; count: number; first: string; last: string; sortKey: string }
+
+function collectTags(counts: Map<string, TagCount>, issueId: string, events: TraceSpiderEvent[]): void {
+  for (const event of events) {
+    for (const [key, value] of eventTags(event)) {
+      const sortKey = `${issueId}\u0000${key}\u0000${value}`;
+      const entry = counts.get(sortKey);
+      if (!entry) { counts.set(sortKey, { issueId, key, value, count: 1, first: event.timestamp, last: event.timestamp, sortKey }); continue; }
+      entry.count++;
+      if (event.timestamp < entry.first) entry.first = event.timestamp;
+      if (event.timestamp > entry.last) entry.last = event.timestamp;
+    }
+  }
+}
+
+export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number; issueTags: number }
+export interface IssueTag { key: string; total: number; distinct: number; values: Array<{ value: string; count: number; first_seen: string; last_seen: string }> }
+
+const ISSUE_ORDER: Record<string, string> = {
+  last_seen: 'last_seen DESC,id DESC', first_seen: 'first_seen DESC,id DESC', events: 'event_count DESC,id DESC', users: 'affected_users DESC,id DESC',
+};
+/** Facets are listed in this order, then custom tags alphabetically. */
+const TAG_ORDER = new Map(['browser', 'browser.name', 'os', 'os.name', 'device', 'url', 'transaction', 'release', 'environment', 'level', 'handled', 'mechanism', 'runtime', 'server_name'].map((key, index) => [key, index]));
 
 function projectFrom(row: Record<string, unknown>): Project {
   return { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };

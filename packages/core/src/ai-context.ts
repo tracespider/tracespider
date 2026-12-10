@@ -15,7 +15,7 @@ function shell(value: string): string { return `'${value.replaceAll("'", `'\\''`
 function patterns(events: StoredEvent[]): string[] {
   const dimensions: Array<[string, (event: StoredEvent) => string | undefined]> = [
     ['release', (event) => event.release],
-    ['browser', (event) => typeof event.contexts.browser?.name === 'string' ? event.contexts.browser.name.slice(0, 160) : undefined],
+    ['browser', (event) => typeof event.contexts.browser?.name === 'string' ? [event.contexts.browser.name, typeof event.contexts.browser.version === 'string' ? event.contexts.browser.version.split('.')[0] : undefined].filter(Boolean).join(' ').slice(0, 160) : undefined],
     ['route', (event) => event.transaction ?? (typeof event.contexts.page?.path === 'string' ? event.contexts.page.path : undefined)],
     ['environment', (event) => event.environment],
   ];

@@ -174,7 +174,7 @@ describe('roles, invites and API tokens', () => {
     assert.equal((await api.request('POST', '/api/v1/tokens', { name: 'nested', scopes: ['issue:read'] }, bearer)).status, 403);
 
     const tools = await api.request('POST', '/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, bearer);
-    assert.deepEqual(tools.body.result.tools.map((tool: { name: string }) => tool.name).sort(), ['get_reproduction_pack', 'list_unresolved_issues']);
+    assert.deepEqual(tools.body.result.tools.map((tool: { name: string }) => tool.name).sort(), ['get_issue_tags', 'get_reproduction_pack', 'list_unresolved_issues']);
 
     assert.equal((await owner.request('DELETE', `/api/v1/tokens/${created.body.apiToken.id}`)).status, 204);
     assert.equal((await api.request('GET', '/api/v1/projects', undefined, bearer)).status, 401);
