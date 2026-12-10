@@ -16,12 +16,13 @@
     "dev": "npm run dev -w @tracespider/server",
     "start": "node apps/server/dist/index.js",
     "typecheck": "npm run build",
-    "test": "npm run test -w @tracespider/server",
+    "test": "npm run test --workspaces --if-present",
     "changeset": "changeset",
     "version:packages": "changeset version",
     "release:packages": "npm run build && changeset publish",
     "pack:check": "npm pack -w @tracespider/core --dry-run && npm pack -w @tracespider/sdk --dry-run",
-    "demo": "node examples/node-demo.mjs"
+    "demo": "node examples/node-demo.mjs",
+    "bench": "node scripts/bench-ingest.mjs"
   },
   "devDependencies": {
     "@changesets/cli": "^3.1.0",

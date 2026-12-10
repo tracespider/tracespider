@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { culprit, fingerprintEvent, issueTitle, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import { migrate } from './migrations.js';
 
 export interface DbAdapter {
@@ -9,7 +9,17 @@ export interface DbAdapter {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   transaction<T>(callback: () => Promise<T>): Promise<T>;
 }
-export interface IngestResult { eventId: string; issueId: string; isNew: boolean; isRegression: boolean }
+export interface IngestResult {
+  eventId: string;
+  issueId: string;
+  isNew: boolean;
+  isRegression: boolean;
+  /** The issue after this batch was applied. Missing for events that were already stored (duplicate event IDs). */
+  issue?: Issue;
+  /** The issue's event count before this event. Only the first event of a batch for an issue carries the real value. */
+  countBefore?: number;
+  receivedAt: string;
+}
 
 interface ProjectCacheEntry { value: Project | null; expires: number }
 export interface SecretCodec { encrypt(value: string): string; decrypt(value: string): string }
@@ -107,7 +117,7 @@ export class Store {
       const groups = new Map<string, Array<{ event: TraceSpiderEvent; index: number }>>();
       events.forEach((event, index) => {
         const duplicateIssue = duplicateMap.get(event.event_id);
-        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false }; return; }
+        if (duplicateIssue) { results[index] = { eventId: event.event_id, issueId: duplicateIssue, isNew: false, isRegression: false, receivedAt }; return; }
         const fingerprint = fingerprintEvent(event);
         const group = groups.get(fingerprint) ?? [];
         group.push({ event, index });
@@ -115,7 +125,12 @@ export class Store {
       });
 
       for (const [fingerprint, group] of groups) {
-        const existing = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+        let existing = await this.db.query<Record<string, unknown>>('SELECT * FROM issues WHERE project_id=? AND fingerprint=?', [projectId, fingerprint]);
+        if (!existing[0]) {
+          // Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint.
+          const legacy = legacyFingerprintEvent(group[0].event);
+          if (legacy !== fingerprint) existing = await this.db.query<Record<string, unknown>>('UPDATE issues SET fingerprint=? WHERE project_id=? AND fingerprint=? RETURNING *', [fingerprint, projectId, legacy]);
+        }
         let previous = existing[0] ? issueFrom(existing[0]) : null;
         let issueId = previous?.id ?? uuidV7();
         let isNew = !previous;
@@ -148,10 +163,12 @@ export class Store {
           const inserted = await this.db.query<{ issue_id: string }>('INSERT INTO issue_users (issue_id,user_hash) VALUES (?,?) ON CONFLICT(issue_id,user_hash) DO NOTHING RETURNING issue_id', [issueId, userHash]);
           if (inserted.length) newUsers++;
         }
-        await this.db.query(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=?,last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=?`, [
+        const updatedRows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET title=?,culprit=?,level=?,first_seen=CASE WHEN ?<first_seen THEN ? ELSE first_seen END,last_seen=CASE WHEN ?>last_seen THEN ? ELSE last_seen END,event_count=event_count+?,affected_users=affected_users+?,last_event_id=?,last_release=COALESCE(?,last_release),environment=?,status=CASE WHEN status='resolved' THEN 'unresolved' ELSE status END WHERE id=? RETURNING *`, [
           issueTitle(latest), culprit(latest), latest.level, earliest.timestamp, earliest.timestamp, latest.timestamp, latest.timestamp,
           group.length, newUsers, latest.event_id, latest.release ?? null, latest.environment, issueId,
         ]);
+        const issue = issueFrom(updatedRows[0]);
+        let countBefore = issue.event_count - group.length;
         const hourly = new Map<string, number>();
         for (const { event, index } of group) {
           await this.db.query('INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)', [
@@ -162,9 +179,10 @@ export class Store {
           }
           const bucket = event.timestamp.slice(0, 13);
           hourly.set(bucket, (hourly.get(bucket) ?? 0) + 1);
-          results[index] = { eventId: event.event_id, issueId, isNew: isNew && results[index] === undefined, isRegression: isRegression && results[index] === undefined };
+          results[index] = { eventId: event.event_id, issueId, isNew, isRegression, issue, countBefore, receivedAt };
           isNew = false;
           isRegression = false;
+          countBefore = issue.event_count;
         }
         for (const [bucket, count] of hourly) {
           await this.db.query(`INSERT INTO issue_hourly_stats (project_id,issue_id,hour_bucket,event_count) VALUES (?,?,?,?) ON CONFLICT(project_id,issue_id,hour_bucket) DO UPDATE SET event_count=issue_hourly_stats.event_count+excluded.event_count`, [projectId, issueId, bucket, count]);
@@ -219,7 +237,7 @@ export class Store {
     const [totals, series, sessions] = await Promise.all([
       this.db.query<{ count: number; unresolved: number; users: number; events: number }>(`SELECT COUNT(*) count,COALESCE(SUM(CASE WHEN status='unresolved' THEN 1 ELSE 0 END),0) unresolved,COALESCE(SUM(affected_users),0) users,COALESCE(SUM(event_count),0) events FROM issues WHERE project_id=?`, [projectId]),
       this.db.query<{ bucket: string; count: number }>(`SELECT hour_bucket bucket,SUM(event_count) count FROM issue_hourly_stats WHERE project_id=? AND hour_bucket>=? GROUP BY hour_bucket ORDER BY hour_bucket`, [projectId, new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 13)]),
-      this.db.query<{ total: number; crashed: number }>(`SELECT COUNT(*) total,COALESCE(SUM(CASE WHEN status='crashed' THEN 1 ELSE 0 END),0) crashed FROM sessions WHERE project_id=?`, [projectId]),
+      this.db.query<{ total: number; crashed: number }>(`SELECT COUNT(*) total,COALESCE(SUM(CASE WHEN status='crashed' THEN 1 ELSE 0 END),0) crashed FROM sessions WHERE project_id=? AND started_at>=?`, [projectId, new Date(Date.now() - 7 * 86400_000).toISOString()]),
     ]);
     return {
       events: Number(totals[0]?.events ?? 0), issues: Number(totals[0]?.count ?? 0), unresolved: Number(totals[0]?.unresolved ?? 0), affectedUsers: Number(totals[0]?.users ?? 0),

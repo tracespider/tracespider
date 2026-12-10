@@ -19,6 +19,7 @@
   "dependencies": { "@tracespider/core": "0.1.0" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
     "prepack": "npm run build"
   },
   "keywords": ["error-monitoring", "observability", "browser", "nodejs", "tracespider"],

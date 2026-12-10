@@ -179,7 +179,95 @@ async function refresh() {
   if (stats.crashFreeSessions !== null) metrics.push(['Crash-free sessions', `${stats.crashFreeSessions}%`]);
   $('#metrics').innerHTML = metrics.map(([label, value]) => `<div class="metric"><span>${label}</span><strong>${typeof value === 'number' ? Number(value).toLocaleString() : esc(value)}</strong></div>`).join('');
   $('#nav-count').textContent = stats.unresolved;
+  renderTrend(stats.series);
   renderIssues(data.issues);
+}
+
+/** Events per hour for the last 7 days, from the hourly buckets the server keeps after raw events expire. */
+function renderTrend(series) {
+  const HOURS = 168;
+  const counts = new Map(series.map((row) => [row.bucket, row.count]));
+  const currentHour = Math.floor(Date.now() / 3600_000) * 3600_000;
+  const points = Array.from({ length: HOURS }, (_, index) => {
+    const date = new Date(currentHour - (HOURS - 1 - index) * 3600_000);
+    return { date, count: counts.get(date.toISOString().slice(0, 13)) || 0 };
+  });
+  const total = points.reduce((sum, point) => sum + point.count, 0);
+  const card = $('#trend');
+  card.innerHTML = '<h3>Events per hour · last 7 days</h3>';
+  if (!total) { card.insertAdjacentHTML('beforeend', '<div class="trend-empty">No events in the last 7 days</div>'); return; }
+
+  const max = Math.max(...points.map((point) => point.count));
+  const peak = points.find((point) => point.count === max);
+  const hourLabel = (date) => new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+  const dayLabel = (date) => new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(date);
+  const WIDTH = 1000, HEIGHT = 120, TOP = 6;
+  const x = (index) => (index / (HOURS - 1)) * WIDTH;
+  const y = (count) => TOP + (1 - count / max) * (HEIGHT - TOP);
+  const line = points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(point.count).toFixed(1)}`).join('');
+  const days = points.map((point, index) => ({ point, index })).filter(({ point }) => point.date.getHours() === 0);
+  const daily = new Map();
+  for (const point of points) daily.set(dayLabel(point.date), (daily.get(dayLabel(point.date)) || 0) + point.count);
+
+  card.insertAdjacentHTML('beforeend', `
+    <div class="trend-body">
+      <div class="trend-axis"><span>${Number(max).toLocaleString()}</span><span>0</span></div>
+      <div class="trend-plot" tabindex="0" role="img" aria-label="Events per hour over the last 7 days: ${total.toLocaleString()} in total, peak of ${max.toLocaleString()} at ${esc(hourLabel(peak.date))}. Use the left and right arrow keys to read each hour.">
+        <svg viewBox="0 0 ${WIDTH} ${HEIGHT}" preserveAspectRatio="none" aria-hidden="true">
+          <line class="trend-grid" x1="0" x2="${WIDTH}" y1="${TOP}" y2="${TOP}" vector-effect="non-scaling-stroke"/>
+          <line class="trend-grid" x1="0" x2="${WIDTH}" y1="${HEIGHT}" y2="${HEIGHT}" vector-effect="non-scaling-stroke"/>
+          <path class="trend-area" d="${line}L${WIDTH},${HEIGHT}L0,${HEIGHT}Z"/>
+          <path class="trend-line" d="${line}" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <div class="trend-crosshair" hidden></div><div class="trend-dot" hidden></div><div class="trend-tooltip" hidden></div>
+      </div>
+      <div class="trend-ticks">${days.map(() => '<span></span>').join('')}</div>
+    </div>
+    <details class="trend-table"><summary>Show daily totals</summary><table><thead><tr><th>Day</th><th>Events</th></tr></thead><tbody></tbody></table></details>`);
+
+  // Positions are set through the CSSOM because the CSP forbids inline style attributes.
+  card.querySelectorAll('.trend-ticks span').forEach((tick, position) => {
+    const left = (x(days[position].index) / WIDTH) * 100;
+    tick.textContent = dayLabel(days[position].point.date);
+    tick.style.left = `${left}%`;
+    tick.classList.toggle('start', left < 4);
+    tick.classList.toggle('end', left > 96);
+  });
+  const tbody = card.querySelector('tbody');
+  for (const [day, count] of daily) {
+    const row = tbody.insertRow();
+    row.insertCell().textContent = day;
+    row.insertCell().textContent = count.toLocaleString();
+  }
+
+  const plot = card.querySelector('.trend-plot');
+  const [crosshair, dot, tooltip] = ['.trend-crosshair', '.trend-dot', '.trend-tooltip'].map((selector) => plot.querySelector(selector));
+  let active = HOURS - 1;
+  const show = (index) => {
+    active = Math.max(0, Math.min(HOURS - 1, index));
+    const point = points[active];
+    const left = (x(active) / WIDTH) * 100;
+    crosshair.style.left = dot.style.left = `${left}%`;
+    dot.style.top = `${(y(point.count) / HEIGHT) * 100}%`;
+    tooltip.textContent = `${hourLabel(point.date)} · ${point.count.toLocaleString()} ${point.count === 1 ? 'event' : 'events'}`;
+    tooltip.style.left = `${left}%`;
+    tooltip.classList.toggle('flip', left > 70);
+    crosshair.hidden = dot.hidden = tooltip.hidden = false;
+  };
+  const hide = () => { crosshair.hidden = dot.hidden = tooltip.hidden = true; };
+  plot.addEventListener('pointermove', (event) => {
+    const box = plot.getBoundingClientRect();
+    show(Math.round(((event.clientX - box.left) / box.width) * (HOURS - 1)));
+  });
+  plot.addEventListener('pointerleave', hide);
+  plot.addEventListener('focus', () => show(active));
+  plot.addEventListener('blur', hide);
+  plot.addEventListener('keydown', (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1, Home: -HOURS, End: HOURS }[event.key];
+    if (step === undefined) return;
+    event.preventDefault();
+    show(active + step);
+  });
 }
 
 function renderIssues(issues) {

@@ -1,5 +1,5 @@
 import { BaseClient, type ClientOptions, type Scope } from './client.js';
-import { eventId, type JsonObject } from '@tracespider/core';
+import { eventId, parseStack, type DebugImage, type JsonObject, type StackFrame } from '@tracespider/core';
 
 export interface BrowserOptions extends ClientOptions {
   autoInstrument?: boolean;
@@ -10,9 +10,13 @@ let defaultClient: BrowserClient | undefined;
 
 export class BrowserClient extends BaseClient {
   private cleanups: Array<() => void> = [];
+  protected override defaultMaxDuplicatesPerMinute = 10;
+  private pagePath = location.pathname;
 
   constructor(options: BrowserOptions) {
     super(options);
+    // One trace per page view: errors and the requests made on the same page share a trace ID.
+    this.scope.trace_id = eventId();
     this.addBreadcrumb({ category: 'navigation', type: 'navigation', message: 'Page loaded', data: { url: location.href } });
     if (options.autoInstrument !== false) this.instrument();
     this.reportSession();
@@ -34,6 +38,10 @@ export class BrowserClient extends BaseClient {
 
   capture(partial: Parameters<BaseClient['capture']>[0]): string {
     partial.session_id ??= sessionId();
+    if (!partial.debug_meta) {
+      const images = debugImages(partial.exception?.values.flatMap((value) => value.stacktrace?.frames ?? []) ?? []);
+      if (images.length) partial.debug_meta = { images };
+    }
     if ((this.options as BrowserOptions).captureDomSnapshot) {
       partial.extra = { ...partial.extra, dom_snapshot: domSnapshot() };
     }
@@ -76,6 +84,10 @@ export class BrowserClient extends BaseClient {
   private navigation(type: string): void {
     this.addBreadcrumb({ category: 'navigation', type: 'navigation', message: `Navigation (${type})`, data: { url: location.href } });
     this.setTag('route', location.pathname);
+    if (location.pathname !== this.pagePath) {
+      this.pagePath = location.pathname;
+      this.scope.trace_id = eventId();
+    }
   }
 
   private traceHeaders(url: string): Record<string, string> {
@@ -90,8 +102,7 @@ export class BrowserClient extends BaseClient {
       try { allowed = new URL(url, location.href).origin === location.origin; } catch { allowed = false; }
     }
     if (!allowed) return {};
-    const traceId = eventId();
-    this.currentScope().trace_id = traceId;
+    const traceId = this.scope.trace_id ??= eventId();
     return { traceparent: `00-${traceId}-${eventId().slice(0, 16)}-01` };
   }
 
@@ -234,6 +245,35 @@ function sessionId(): string {
     if (!id) { id = crypto.randomUUID(); sessionStorage.setItem('tracespider.session', id); }
     return id;
   } catch { return 'unavailable'; }
+}
+
+let debugIdFiles: { count: number; files: Map<string, string> } | undefined;
+
+/**
+ * Source map debug IDs for the scripts in a stack. Build tools that inject debug IDs (such as `sentry-cli sourcemaps
+ * inject`) register them in a global map keyed by a stack trace captured inside each script.
+ */
+function debugImages(frames: StackFrame[]): DebugImage[] {
+  const scope = globalThis as { _sentryDebugIds?: Record<string, string>; _tracespiderDebugIds?: Record<string, string> };
+  const registries = [scope._sentryDebugIds, scope._tracespiderDebugIds].filter((item): item is Record<string, string> => Boolean(item));
+  const count = registries.reduce((total, registry) => total + Object.keys(registry).length, 0);
+  if (!count) return [];
+  if (debugIdFiles?.count !== count) {
+    const files = new Map<string, string>();
+    for (const registry of registries) {
+      for (const [stack, debugId] of Object.entries(registry)) {
+        const file = parseStack(stack).findLast((frame) => frame.abs_path)?.abs_path;
+        if (file) files.set(file, debugId);
+      }
+    }
+    debugIdFiles = { count, files };
+  }
+  const images = new Map<string, DebugImage>();
+  for (const frame of frames) {
+    const debugId = frame.abs_path ? debugIdFiles.files.get(frame.abs_path) : undefined;
+    if (debugId && !images.has(frame.abs_path!)) images.set(frame.abs_path!, { type: 'sourcemap', code_file: frame.abs_path!, debug_id: debugId });
+  }
+  return [...images.values()];
 }
 
 function selector(element: Element): string {

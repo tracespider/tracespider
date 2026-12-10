@@ -1,9 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { formatAiContext, sanitizeEvent, type Issue, type Project } from '@tracespider/core';
+import { formatAiContext, sanitizeEvent, type Issue, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
 import { SecretBox } from './auth/crypto.js';
@@ -13,14 +13,14 @@ import { bootstrapAdmin, registerAuth, validEmail } from './auth/routes.js';
 import { AuthStore } from './auth/store.js';
 import { assertLegacyToken, parseTrustProxy, resolveSecretKey, type TrustProxy } from './config.js';
 import { isInboundNoise, isLikelyExternalError } from './filters.js';
-import { IngestQueue } from './ingest-queue.js';
+import { IngestQueue, QueueFullError } from './ingest-queue.js';
 import { createMailerFromEnv, type Mailer } from './mailer.js';
 import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
 import { RateLimiter } from './rate-limit.js';
 import { parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
-import { createStore, type Store } from './storage.js';
+import { createStore, type IngestResult, type Store } from './storage.js';
 import { parseEvent } from './validation.js';
 
 export interface AppOptions {
@@ -44,6 +44,8 @@ export interface AppOptions {
   logger?: boolean;
   agentEnabled?: boolean;
   ingestPerMinute?: number;
+  /** Release Health sessions accepted per project per minute; defaults to TRACESPIDER_SESSIONS_PER_MINUTE (6000). */
+  sessionsPerMinute?: number;
   artifactStore?: ArtifactStore;
   ingestFlushMs?: number;
   ingestBatchSize?: number;
@@ -89,12 +91,23 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const authPrune = setInterval(() => { void authStore.prune().catch((error) => app.log.warn(error)); }, 3600_000);
   authPrune.unref();
   const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.TRACESPIDER_INGEST_PER_MINUTE ?? 600));
+  // Separate bucket: one session per page view would otherwise use up the error quota.
+  const sessionLimiter = new RateLimiter(options.sessionsPerMinute ?? Number(process.env.TRACESPIDER_SESSIONS_PER_MINUTE ?? 6000));
   const artifacts = options.artifactStore ?? (store.db.kind === 'sqlite'
     ? new LocalArtifactStore(process.env.TRACESPIDER_ARTIFACT_DIR ?? '.tracespider/artifacts')
     : new DatabaseArtifactStore(store));
   const symbolicator = new SourceMapSymbolicator(artifacts, store);
   const ingestQueue = new IngestQueue((projectId, events) => store.ingestBatch(projectId, events), options.ingestFlushMs ?? 25, options.ingestBatchSize ?? 200);
-  const alertTimes = new Map<string, number>();
+  /** Alert key → time until which the same alert is not sent again. Bounded, since issue IDs grow without limit. */
+  const alertCooldowns = new Map<string, number>();
+  const alertAllowed = (key: string, cooldownMs: number): boolean => {
+    const now = Date.now();
+    if ((alertCooldowns.get(key) ?? 0) > now) return false;
+    if (alertCooldowns.size >= 10_000) for (const [item, until] of alertCooldowns) if (until <= now) alertCooldowns.delete(item);
+    if (alertCooldowns.size >= 10_000) alertCooldowns.delete(alertCooldowns.keys().next().value!);
+    alertCooldowns.set(key, now + cooldownMs);
+    return true;
+  };
   const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
   const settingsProblem = (settings: Project['settings'] | undefined): string | null => {
     const email = settings?.emailAlerts;
@@ -113,29 +126,46 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     return value;
   };
 
-  const ingestEvent = async (current: Project, event: ReturnType<typeof parseEvent>, request: FastifyRequest) => {
-    await symbolicator.symbolicate(event, current.id);
-    const result = await ingestQueue.enqueue(current.id, event);
-    const issue = await store.getIssue(current.id, result.issueId);
-    const stored = await store.getEvent(current.id, result.issueId, result.eventId);
-    if (issue && stored) {
-      const isSpike = [10, 50, 100, 500, 1000].includes(issue.event_count) && Date.parse(issue.last_seen) - Date.parse(issue.first_seen) <= 5 * 60_000;
-      const trigger = result.isRegression ? 'regression' : result.isNew ? 'new' : isSpike ? 'spike' : undefined;
-      const alertKey = `${issue.id}:${trigger}`;
-      const cooldown = (current.settings.alertCooldownMinutes ?? 5) * 60_000;
-      if (trigger && Date.now() - (alertTimes.get(alertKey) ?? 0) >= cooldown) {
-        alertTimes.set(alertKey, Date.now());
-        void sendAlert(current, issue, stored, trigger).catch((error) => request.log.warn({ error }, 'Alert delivery failed'));
-        if (mailer) void sendEmailAlert(mailer, current, issue, stored, trigger, publicUrl).catch((error) => request.log.warn({ error }, 'Alert email failed'));
-      }
-      const minEvents = current.settings.agent?.minEvents ?? 1;
-      const maxPerHour = current.settings.agent?.maxPerHour ?? 5;
-      const recentRuns = current.settings.autoAgent && (result.isNew || result.isRegression) ? await store.countRecentAutoAgentRuns(current.id, new Date(Date.now() - 3600_000).toISOString()) : 0;
-      if ((result.isNew || result.isRegression) && (options.agentEnabled || current.settings.agent?.command) && current.settings.autoAgent && issue.event_count >= minEvents && recentRuns < maxPerHour && !isLikelyExternalError(stored)) {
-        await store.createAgentRun(current, issue, stored.event_id, 'auto');
-      }
+  const afterIngest = async (current: Project, event: TraceSpiderEvent, result: IngestResult, request: FastifyRequest) => {
+    const issue = result.issue;
+    if (!issue) return;
+    const stored: StoredEvent = { ...event, project_id: current.id, issue_id: issue.id, received_at: result.receivedAt };
+    const before = result.countBefore ?? issue.event_count;
+    const isSpike = SPIKE_THRESHOLDS.some((threshold) => before < threshold && issue.event_count >= threshold)
+      && Date.parse(issue.last_seen) - Date.parse(issue.first_seen) <= 5 * 60_000;
+    const trigger = result.isRegression ? 'regression' : result.isNew ? 'new' : isSpike ? 'spike' : undefined;
+    if (trigger && alertAllowed(`${issue.id}:${trigger}`, (current.settings.alertCooldownMinutes ?? 5) * 60_000)) {
+      void sendAlert(current, issue, stored, trigger).catch((error) => request.log.warn({ error }, 'Alert delivery failed'));
+      if (mailer) void sendEmailAlert(mailer, current, issue, stored, trigger, publicUrl).catch((error) => request.log.warn({ error }, 'Alert email failed'));
     }
-    return result;
+    if (!(result.isNew || result.isRegression) || !current.settings.autoAgent || !(options.agentEnabled || current.settings.agent?.command)) return;
+    const minEvents = current.settings.agent?.minEvents ?? 1;
+    const maxPerHour = current.settings.agent?.maxPerHour ?? 5;
+    if (issue.event_count < minEvents || isLikelyExternalError(stored)) return;
+    if (await store.countRecentAutoAgentRuns(current.id, new Date(Date.now() - 3600_000).toISOString()) >= maxPerHour) return;
+    await store.createAgentRun(current, issue, stored.event_id, 'auto');
+  };
+
+  /** Symbolicates and stores the events of one request in a single queue batch, then evaluates alerts. */
+  const ingestEvents = async (current: Project, events: TraceSpiderEvent[], request: FastifyRequest): Promise<IngestResult[]> => {
+    if (!events.length) return [];
+    await Promise.all(events.map((event) => symbolicator.symbolicate(event, current.id)));
+    const results = await ingestQueue.enqueueMany(current.id, events);
+    for (const [index, result] of results.entries()) await afterIngest(current, events[index], result, request);
+    return results;
+  };
+
+  /** Storage problems are temporary for the client: answer 503 so SDKs retry instead of dropping the events. */
+  const ingestUnavailable = (error: unknown, request: FastifyRequest, reply: FastifyReply) => {
+    if (error instanceof QueueFullError) return reply.code(503).header('retry-after', '1').send({ error: 'Ingest queue is full' });
+    request.log.error({ error }, 'Failed to store events');
+    return reply.code(503).header('retry-after', '5').send({ error: 'Events could not be stored. Retry later.' });
+  };
+  const keepEvent = (current: Project, event: TraceSpiderEvent) => current.settings.inboundFilters === false || !isInboundNoise(event);
+  const originAllowed = (current: Project, request: FastifyRequest) => {
+    const origin = request.headers.origin;
+    const allowed = current.settings.allowedOrigins;
+    return !origin || !allowed?.length || allowed.includes('*') || allowed.includes(origin);
   };
 
   app.addHook('onSend', async (request, reply, payload) => {
@@ -159,20 +189,16 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
 
   app.get('/api/health', async () => ({ ok: true, service: 'tracespider', version: '0.1.0', database: store.db.kind, agent: options.agentEnabled ?? false, ingestPending: ingestQueue.pending }));
+  // Ingest bodies are decoded here; JSON routes parse them, the Sentry route reads the raw envelope bytes.
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {
-    try {
-      const encoding = request.headers['content-encoding'];
-      if (encoding && encoding !== 'identity' && encoding !== 'gzip') {
-        const error = new Error('Unsupported content encoding') as Error & { statusCode?: number };
-        error.statusCode = 415;
-        done(error); return;
-      }
-      const input = encoding === 'gzip' ? gunzipSync(body, { maxOutputLength: 5 * 1024 * 1024 }) : body;
-      done(null, JSON.parse(input.toString('utf8')));
-    } catch (error) { done(error as Error); }
+    try { done(null, JSON.parse(decodeBody(body, request.headers['content-encoding'], 5 * 1024 * 1024).toString('utf8'))); } catch (error) { done(error as Error); }
+  });
+  // navigator.sendBeacon and Sentry browser SDKs send text/plain to avoid CORS preflights.
+  app.addContentTypeParser('text/plain', { parseAs: 'buffer' }, (request, body, done) => {
+    try { done(null, decodeBody(body, request.headers['content-encoding'], 5 * 1024 * 1024)); } catch (error) { done(error as Error); }
   });
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 20 * 1024 * 1024 }, (request, body, done) => {
-    try { done(null, decodeBody(body, request.headers['content-encoding'], 20 * 1024 * 1024)); } catch (error) { done(error as Error); }
+    try { done(null, decodeBody(body, request.headers['content-encoding'], 20 * 1024 * 1024).toString('utf8')); } catch (error) { done(error as Error); }
   });
   app.addContentTypeParser('application/x-sentry-envelope', { parseAs: 'buffer' }, (request, body, done) => {
     try { done(null, decodeBody(body, request.headers['content-encoding'], 5 * 1024 * 1024)); } catch (error) { done(error as Error); }
@@ -185,11 +211,12 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const current = await project(request, reply); if (!current) return;
     const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
-    const origin = request.headers.origin;
-    if (origin && current.settings.allowedOrigins?.length && !current.settings.allowedOrigins.includes('*') && !current.settings.allowedOrigins.includes(origin)) return reply.code(403).send({ error: 'Origin is not allowed' });
-    const body = request.body as { session_id?: string; release?: string; environment?: string; started_at?: string };
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const body = jsonBody(request.body) as { session_id?: string; release?: string; environment?: string; started_at?: string } | undefined;
     if (!body?.session_id || !body.release) return reply.code(400).send({ error: 'session_id and release are required' });
-    await store.recordSession(current.id, { session_id: body.session_id.slice(0, 128), release: body.release.slice(0, 256), environment: String(body.environment ?? 'production').slice(0, 128), started_at: body.started_at ?? new Date().toISOString() });
+    if (!sessionLimiter.allow(current.id, 1)) return reply.code(429).header('retry-after', '60').send({ error: 'Project session rate limit exceeded' });
+    const startedAt = new Date(body.started_at ?? Date.now());
+    await store.recordSession(current.id, { session_id: String(body.session_id).slice(0, 128), release: String(body.release).slice(0, 256), environment: String(body.environment ?? 'production').slice(0, 128), started_at: Number.isNaN(startedAt.getTime()) ? new Date().toISOString() : startedAt.toISOString() });
     return reply.code(202).send({ accepted: true });
   });
 
@@ -198,29 +225,27 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!current) return;
     const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
-    const origin = request.headers.origin;
-    if (origin && current.settings.allowedOrigins?.length && !current.settings.allowedOrigins.includes('*') && !current.settings.allowedOrigins.includes(origin)) {
-      return reply.code(403).send({ error: 'Origin is not allowed' });
-    }
-    const body = request.body as { events?: unknown[] } | unknown;
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const body = jsonBody(request.body);
+    if (body === undefined) return reply.code(400).send({ error: 'Body must be a JSON event or {events:[...]}' });
     const inputs = Array.isArray((body as { events?: unknown[] }).events) ? (body as { events: unknown[] }).events : [body];
     if (!inputs.length || inputs.length > 100) return reply.code(400).send({ error: 'A batch must contain 1–100 events' });
     if (!limiter.allow(current.id, inputs.length)) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
-    const results = [];
+    const events: TraceSpiderEvent[] = [];
     const rejected: Array<{ index: number; error: string }> = [];
     let filtered = 0;
     for (const [index, input] of inputs.entries()) {
+      if (Math.random() >= (current.settings.sampleRate ?? 1)) { filtered++; continue; }
       try {
-        if (Math.random() >= (current.settings.sampleRate ?? 1)) { filtered++; continue; }
         const event = sanitizeEvent(parseEvent(input));
-        if (current.settings.inboundFilters !== false && isInboundNoise(event)) { filtered++; continue; }
-        results.push(await ingestEvent(current, event, request));
+        if (keepEvent(current, event)) events.push(event); else filtered++;
       } catch (error) {
-        if (error instanceof Error && error.message === 'Ingest queue is full') return reply.code(503).header('retry-after', '1').send({ error: 'Ingest queue is full' });
         rejected.push({ index, error: error instanceof Error ? error.message : 'Invalid event' });
       }
     }
-    return reply.code(202).send({ accepted: results.length, filtered, rejected, results });
+    let results: IngestResult[];
+    try { results = await ingestEvents(current, events, request); } catch (error) { return ingestUnavailable(error, request, reply); }
+    return reply.code(202).send({ accepted: results.length, filtered, rejected, results: results.map(({ eventId, issueId, isNew, isRegression }) => ({ eventId, issueId, isNew, isRegression })) });
   });
 
   app.post('/v1/logs', async (request, reply) => {
@@ -228,35 +253,34 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const key = String(request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key ?? '');
     const current = await store.getProjectByKey(key);
     if (!current) return reply.code(401).send({ error: 'Invalid public key' });
-    const origin = request.headers.origin;
-    if (origin && current.settings.allowedOrigins?.length && !current.settings.allowedOrigins.includes('*') && !current.settings.allowedOrigins.includes(origin)) return reply.code(403).send({ error: 'Origin is not allowed' });
-    const events = parseOtlpLogs(request.body, key).map((event) => sanitizeEvent(parseEvent(event)));
-    if (events.length > 100) return reply.code(400).send({ error: 'A batch must contain at most 100 log records' });
-    if (!limiter.allow(current.id, Math.max(events.length, 1))) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
-    const results = [];
-    for (const event of events) {
-      if (current.settings.inboundFilters !== false && isInboundNoise(event)) continue;
-      results.push(await ingestEvent(current, event, request));
-    }
-    return { partialSuccess: {}, accepted: results.length };
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const parsed = parseOtlpLogs(jsonBody(request.body), key);
+    if (parsed.events.length > 100) return reply.code(400).send({ error: 'A batch must contain at most 100 error log records' });
+    if (parsed.events.length && !limiter.allow(current.id, parsed.events.length)) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
+    const events = parsed.events.map((event) => sanitizeEvent(parseEvent(event))).filter((event) => keepEvent(current, event));
+    let results: IngestResult[];
+    try { results = await ingestEvents(current, events, request); } catch (error) { return ingestUnavailable(error, request, reply); }
+    return { partialSuccess: {}, accepted: results.length, filtered: parsed.skipped + parsed.events.length - events.length };
   });
 
   const sentryIngest = async (request: FastifyRequest, reply: FastifyReply) => {
     const current = await project(request, reply); if (!current) return;
+    const query = request.query as { public_key?: string; sentry_key?: string };
     const sentryAuth = String(request.headers['x-sentry-auth'] ?? '');
-    const key = /sentry_key=([^,\s]+)/.exec(sentryAuth)?.[1] ?? request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
+    const key = /sentry_key=([^,\s]+)/.exec(sentryAuth)?.[1] ?? request.headers['x-tracespider-key'] ?? query.sentry_key ?? query.public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
-    if (typeof request.body !== 'string') return reply.code(400).send({ error: 'Envelope body is required' });
-    const origin = request.headers.origin;
-    if (origin && current.settings.allowedOrigins?.length && !current.settings.allowedOrigins.includes('*') && !current.settings.allowedOrigins.includes(origin)) return reply.code(403).send({ error: 'Origin is not allowed' });
-    const events = parseSentryEnvelope(request.body).map((event) => sanitizeEvent(parseEvent(event)));
-    if (!events.length || events.length > 100) return reply.code(400).send({ error: 'Envelope must contain 1–100 events' });
-    if (!limiter.allow(current.id, events.length)) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
-    const results = [];
-    for (const event of events) {
-      if (current.settings.inboundFilters !== false && isInboundNoise(event)) continue;
-      results.push(await ingestEvent(current, event, request));
+    if (!Buffer.isBuffer(request.body) && typeof request.body !== 'string') return reply.code(400).send({ error: 'Envelope body is required' });
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const parsed = parseSentryEnvelope(request.body);
+    if (parsed.length > 100) return reply.code(400).send({ error: 'Envelope must contain at most 100 events' });
+    // Envelopes that carry only sessions, transactions, or client reports are accepted and ignored.
+    if (parsed.length && !limiter.allow(current.id, parsed.length)) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
+    const events: TraceSpiderEvent[] = [];
+    for (const input of parsed) {
+      try { const event = sanitizeEvent(parseEvent(input)); if (keepEvent(current, event)) events.push(event); } catch { /* Skip invalid events like the native endpoint does. */ }
     }
+    let results: IngestResult[];
+    try { results = await ingestEvents(current, events, request); } catch (error) { return ingestUnavailable(error, request, reply); }
     return { id: results[0]?.eventId, accepted: results.length };
   };
   app.post('/api/v1/:projectId/envelope', sentryIngest);
@@ -385,15 +409,25 @@ function dsn(request: FastifyRequest, project: Project, publicUrl?: string): str
   return `${base.replace('://', `://${project.public_key}@`)}/api/v1/${project.id}`;
 }
 
-function decodeBody(body: string | Buffer, encoding: string | undefined, maxOutputLength: number): string {
-  if (encoding && encoding !== 'identity' && encoding !== 'gzip') {
-    const error = new Error('Unsupported content encoding') as Error & { statusCode?: number };
-    error.statusCode = 415;
-    throw error;
-  }
+const SPIKE_THRESHOLDS = [10, 50, 100, 500, 1000];
+
+/** Decompresses a request body. gzip, br (used by some Sentry SDKs), and deflate are supported. */
+function decodeBody(body: string | Buffer, encoding: string | undefined, maxOutputLength: number): Buffer {
   const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
-  const input = encoding === 'gzip' ? gunzipSync(buffer, { maxOutputLength }) : buffer;
-  return input.toString('utf8');
+  const name = encoding?.trim().toLowerCase();
+  if (!name || name === 'identity') return buffer;
+  if (name === 'gzip' || name === 'x-gzip') return gunzipSync(buffer, { maxOutputLength });
+  if (name === 'br') return brotliDecompressSync(buffer, { maxOutputLength });
+  if (name === 'deflate') return inflateSync(buffer, { maxOutputLength });
+  const error = new Error('Unsupported content encoding') as Error & { statusCode?: number };
+  error.statusCode = 415;
+  throw error;
+}
+
+/** Parses JSON sent as text/plain (sendBeacon); already-parsed bodies pass through. Returns undefined for invalid JSON. */
+function jsonBody(body: unknown): unknown {
+  if (!Buffer.isBuffer(body) && typeof body !== 'string') return body;
+  try { return JSON.parse(body.toString()); } catch { return undefined; }
 }
 
 function safeEqual(left: string, right: string): boolean {

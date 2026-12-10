@@ -6,13 +6,13 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 
 - **Complete capture**: Browser global errors, unhandled promise rejections, and Node exceptions; `Error.cause` chains, raw and source-mapped stack traces, user, session, trace, request, and custom tags/contexts/extra.
 - **Path to the error**: Semantic clicks, SPA/browser navigation, Fetch/XHR status, duration, and error response summaries, console and custom breadcrumbs; React/Vue component context, Node local source and outgoing requests, and W3C `traceparent` correlation between frontend and backend.
-- **Noise reduction and diagnosis**: Environment-scoped fingerprints, cross-browser message normalization, custom fingerprints, affected user counts, inbound noise filters, release tracking, automatic reopening of resolved issues on regression, search, and status filters.
+- **Noise reduction and diagnosis**: Environment-scoped fingerprints that survive new deploys (build hashes, script hosts, and minified function names are ignored), cross-browser message normalization, custom fingerprints, client-side limits for error loops, affected user counts, inbound noise filters, release tracking, automatic reopening of resolved issues on regression, search, and status filters.
 - **Production debugging**: Source map resolution by path or Debug ID, LRU cache, 5 lines of source before and after each frame, signed webhooks, and Release Health crash-free session rate.
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
 - **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
 - **Integrations**: Native SDK, Sentry Envelope, OTLP/JSON Logs, and an MCP server for triage and fix actions.
-- **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, issues, stack traces, breadcrumbs, AI log copy, and agent actions are served by the same process.
+- **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issues, stack traces, breadcrumbs, AI log copy, and agent actions are served by the same process.
 - **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, scoped API tokens, an audit log, and a server-side CLI for recovery.
 - **Email**: Optional SMTP for email alerts, self-service password reset, and invitation emails.
 
@@ -49,6 +49,7 @@ init({
   tracePropagationTargets: ['https://api.example.com'],
   sampleRate: 1,
   maxBreadcrumbs: 50,
+  maxDuplicatesPerMinute: 10,        // Identical errors sent per minute (browser default; unlimited in Node)
   denyKeys: ['tenant_secret'],       // Added to the default sensitive keys
   beforeSend(event) { return event; } // Return null to drop the event
 });
@@ -69,7 +70,11 @@ app.get('/orders/:id', async () => { throw new Error('Order failed'); });
 app.use(errorHandler());
 ```
 
-The SDK sends events in batches without blocking your application and gzips them when `CompressionStream` is available. Network errors, 429, and 5xx responses are retried with bounded exponential backoff; 4xx responses are not retried indefinitely. Call `flush()` before a serverless function exits. The in-process queue is not durable, so very high-traffic setups should put a durable queue in front of the gateway. In the browser, the SDK also provides `captureReactError()`, `createVueErrorHandler()`, and an optional summary of the DOM structure around the error (off by default).
+The SDK sends events in batches without blocking your application and gzips them when `CompressionStream` is available. Network errors, 429, and 5xx responses are retried with bounded exponential backoff, and the SDK sends nothing until the backoff (or the server's `Retry-After`) has passed; 4xx responses are not retried indefinitely. When the page is hidden or closed, queued events are sent with `navigator.sendBeacon`. Call `flush()` before a serverless function exits; it also waits for events that are still in `beforeSend`. The in-process queue is not durable, so very high-traffic setups should put a durable queue in front of the gateway.
+
+Identical errors (same level, type, message, and throw location) beyond `maxDuplicatesPerMinute` are dropped on the client, so an error thrown in a render loop cannot flood the server. The limit defaults to 10 per minute in the browser and is off in Node.js, where identical errors usually come from different users.
+
+Trace IDs link events that belong together: in the browser, every error and outgoing request on the same page view shares one trace ID (a new one starts when the path changes); in Node.js, `requestHandler()` continues the incoming `traceparent` or starts a trace per request, and calls made outside a request each get their own trace. The Node.js SDK raises `Error.stackTraceLimit` to 50 frames (V8 keeps 10 by default). In the browser, the SDK also provides `captureReactError()`, `createVueErrorHandler()`, and an optional summary of the DOM structure around the error (off by default).
 
 ### Source maps
 
@@ -84,7 +89,9 @@ curl -X PUT "$TRACESPIDER_URL/api/v1/artifacts/$PROJECT_ID/web%401.4.0/assets/ap
   --data-binary @dist/assets/app.js.map
 ```
 
-The artifact name must match the minified script's file name with `.map` appended, for example `app.a1b2c3.js.map` for `app.a1b2c3.js`. With SQLite, maps are stored gzip-compressed in `.tracespider/artifacts` by default. With Postgres, they are stored in the shared database by default. Parsed `TraceMap` objects are kept in a bounded LRU cache. If a map contains a `debug_id` and events carry the same `debug_id`, resolution no longer depends on matching CDN paths.
+The artifact name must match the minified script's file name with `.map` appended, for example `app.a1b2c3.js.map` for `app.a1b2c3.js`. With SQLite, maps are stored gzip-compressed in `.tracespider/artifacts` by default. With Postgres, they are stored in the shared database by default. Parsed `TraceMap` objects are kept in a bounded LRU cache.
+
+**Debug IDs** make resolution independent of CDN paths and release names. If your build injects debug IDs into each bundle and its map (for example with `sentry-cli sourcemaps inject`), upload the maps as usual: the server reads the `debug_id` field from each map. The browser SDK finds the injected IDs and reports one per script in `debug_meta.images`, and the server resolves every frame with the map of its own file, falling back to the release and path when no map matches. Events from Sentry SDKs carry the same `debug_meta`. The older event-level `debug_id` field is deprecated; the server only uses it when every frame comes from the same file.
 
 ## AI agent → draft PR
 
@@ -95,7 +102,8 @@ The artifact name must match the minified script's file name with `.map` appende
 export TRACESPIDER_TARGET_REPO=/absolute/path/to/target-repo
 export TRACESPIDER_AGENT_BASE_BRANCH=main
 # Example: Claude Code. Any agent that reads TRACESPIDER_PROMPT_FILE works.
-export TRACESPIDER_AGENT_COMMAND='claude -p "$(cat "$TRACESPIDER_PROMPT_FILE")"'
+# acceptEdits lets the non-interactive agent edit files in the worktree.
+export TRACESPIDER_AGENT_COMMAND='claude -p --permission-mode acceptEdits "$(cat "$TRACESPIDER_PROMPT_FILE")"'
 export TRACESPIDER_VERIFY_COMMAND='npm test'
 export TRACESPIDER_AGENT_MODE=draft       # draft (default) / pr / branch
 export TRACESPIDER_AGENT_TIMEOUT_MS=600000
@@ -109,10 +117,10 @@ Configuring the agent command requires the `agent:configure` permission, which o
 ```bash
 curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
   -H "Authorization: Bearer $TRACESPIDER_TOKEN" -H 'content-type: application/json' \
-  -d '{"settings":{"autoAgent":true,"agent":{"targetRepo":"/repos/checkout-web","command":"claude -p \"$(cat \"$TRACESPIDER_PROMPT_FILE\")\"","baseBranch":"main","verifyCommand":"npm test","mode":"draft","passEnv":["ANTHROPIC_API_KEY"],"minEvents":3,"maxPerHour":5}}}'
+  -d '{"settings":{"autoAgent":true,"agent":{"targetRepo":"/repos/checkout-web","command":"claude -p --permission-mode acceptEdits \"$(cat \"$TRACESPIDER_PROMPT_FILE\")\"","baseBranch":"main","verifyCommand":"npm test","mode":"draft","passEnv":["ANTHROPIC_API_KEY"],"minEvents":3,"maxPerHour":5}}}'
 ```
 
-The agent command is a trusted local command granted by an administrator, and it runs only in a newly created worktree. The child process does not inherit the database URL or API tokens. It receives only basic variables such as `PATH` and `HOME`, plus agent keys explicitly allowed through `passEnv`. Error logs are wrapped in random boundary markers and labeled as untrusted data. Pushing and opening PRs are external writes, so use a least-privilege account and review your branch protection. `branch` mode only creates a local branch. Without a verification command, the PR is clearly marked as unverified. `examples/github-autofix.yml` is a reference template for running the fix in your application repository's own CI.
+The agent command is a trusted local command granted by an administrator, and it runs only in a newly created worktree. The child process does not inherit the database URL or API tokens. It receives only basic variables such as `PATH` and `HOME`, plus agent keys explicitly allowed through `passEnv`. Error logs are wrapped in random boundary markers and labeled as untrusted data. Pushing and opening PRs are external writes, so use a least-privilege account and review your branch protection. `branch` mode only creates a local branch. Without a verification command, the PR is clearly marked as unverified. `examples/github-autofix.yml` is a reference template for running the fix in your application repository's own CI instead of on the TraceSpider server. It starts on a `repository_dispatch` event, which TraceSpider does not send yet; trigger it from your own automation (the file shows a `gh api` example).
 
 ## MCP
 
@@ -291,7 +299,7 @@ export TRACESPIDER_SECRET_KEY="$(openssl rand -base64 32)"   # Use the same valu
 npm start
 ```
 
-All instances share Postgres. The API is stateless, and agent jobs are claimed through database state. Write volume is controlled by sampling in both the SDK and the project, and by `TRACESPIDER_INGEST_PER_MINUTE` (default 600 per minute per project per instance). With multiple instances, the rate limit is a per-instance quota. For a strict global quota, rate-limit at a gateway in front of the API.
+All instances share Postgres. The API is stateless, and agent jobs are claimed through database state. Write volume is controlled by sampling in both the SDK and the project, and by `TRACESPIDER_INGEST_PER_MINUTE` (default 600 per minute per project per instance). Release Health sessions have their own limit, `TRACESPIDER_SESSIONS_PER_MINUTE` (default 6000), so page-view traffic never uses up the error quota. With multiple instances, the rate limits are per-instance quotas. For a strict global quota, rate-limit at a gateway in front of the API.
 
 Common environment variables:
 
@@ -315,9 +323,10 @@ Common environment variables:
 | `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events; issues and hourly aggregates are kept |
 | `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | Gzipped source map directory in SQLite mode |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | Ingest limit per project per instance |
+| `TRACESPIDER_SESSIONS_PER_MINUTE` | `6000` | Release Health session limit per project per instance |
 | `TRACESPIDER_API_TOKEN` | None | Deprecated full-access Bearer token, kept only for older deployments; also accepted as the setup code |
 
-Postgres tables are created automatically. Later schema changes run in version order through the `schema_migrations` table, and an advisory lock serializes migrations when several instances start at once. Back up the database before upgrading.
+Postgres tables are created automatically. Later schema changes run in version order through the `schema_migrations` table, and an advisory lock serializes migrations when several instances start at once. Back up the database before upgrading. When the grouping algorithm changes, existing issues keep receiving their events: the first matching event moves an issue to its new fingerprint, so an upgrade does not reopen every active error as a new issue.
 
 ## HTTP API
 
@@ -332,10 +341,10 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `GET /api/v1/auth/oidc/start`, `GET /api/v1/auth/oidc/callback`: OIDC single sign-on.
 - `POST /api/v1/auth/passkey/options|verify`: Passkey sign-in. `GET/POST /api/v1/auth/passkeys`, `POST /api/v1/auth/passkeys/options`, `DELETE /api/v1/auth/passkeys/:id`: Manage your own passkeys (session only).
 - `GET/PATCH /api/v1/instance/settings`, `POST /api/v1/instance/email/test`: Instance security policy, email status, and test email (owner).
-- `POST /api/v1/:projectId/events`: A single event or `{events:[...]}`, with the `X-TraceSpider-Key` header; gzip supported.
-- `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, with `X-Sentry-Auth`.
-- `POST /v1/logs`: OTLP/JSON Logs, with `X-TraceSpider-Key`; Protobuf is not supported.
-- `POST /api/v1/:projectId/sessions`: Release Health session counts.
+- `POST /api/v1/:projectId/events`: A single event or `{events:[...]}` (up to 100), with the `X-TraceSpider-Key` header or `?public_key=`. The body may be `application/json` or JSON sent as `text/plain` (what `navigator.sendBeacon` uses), compressed with gzip, br, or deflate. All events of a request are written in one batch. If they cannot be stored, the response is `503` with `Retry-After`, and SDKs retry.
+- `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, authenticated with `X-Sentry-Auth` or the `?sentry_key=` query parameter that Sentry browser SDKs use; gzip, br, and deflate supported. Event items are ingested; attachments, sessions, transactions, and client reports are skipped.
+- `POST /v1/logs`: OTLP/JSON Logs, with `X-TraceSpider-Key`; Protobuf is not supported. Only records with an `exception.*` attribute or a severity of ERROR or higher become events (the response reports the rest as `filtered`). Severities follow `severityNumber`, falling back to `severityText`, and the record's `traceId` links the event to its trace.
+- `POST /api/v1/:projectId/sessions`: Release Health session counts. The crash-free rate covers sessions started in the last 7 days.
 - `POST /api/mcp`: MCP Streamable HTTP JSON-RPC.
 - `GET/POST /api/v1/projects`, `PATCH /api/v1/projects/:id`: Project management.
 - `GET /api/v1/projects/:id/stats`: Summary metrics.
@@ -361,6 +370,7 @@ Every code commit must update the `[Unreleased]` section of the root [CHANGELOG.
 ```bash
 npm run build
 npm test
+npm run bench   # Ingest throughput through the HTTP route, in process, on a temporary SQLite database
 ```
 
-`npm test` runs the server tests (Node's built-in test runner). They cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation, but in environments without an external database, SQLite results should not be treated as Postgres integration testing.
+`npm test` runs the core, SDK, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, and spike alerts. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation, but in environments without an external database, SQLite results should not be treated as Postgres integration testing.

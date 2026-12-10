@@ -23,6 +23,8 @@ export class NodeClient extends BaseClient {
   private installed = false;
   constructor(options: NodeOptions) {
     super(options);
+    // V8 keeps only 10 frames by default, which often cuts off the application code that led to the error.
+    if (Error.stackTraceLimit < 50) Error.stackTraceLimit = 50;
     if (options.autoInstrument !== false) this.instrument(options);
   }
   platform() { return 'node' as const; }
@@ -44,7 +46,7 @@ export class NodeClient extends BaseClient {
     return (request: RequestLike, response: ResponseLike, next: Next) => {
       const scope: Scope = {
         tags: {}, contexts: {}, breadcrumbs: [], request: requestContext(request),
-        trace_id: parseTraceParent(request.headers?.traceparent),
+        trace_id: parseTraceParent(request.headers?.traceparent) ?? eventId(),
       };
       request[scopeSymbol] = scope;
       response.on?.('finish', () => this.addBreadcrumb({ category: 'http', type: 'http', message: `${request.method ?? 'GET'} ${request.originalUrl ?? request.url ?? '/'} → ${response.statusCode ?? 0}`, data: { status: response.statusCode } }));
@@ -86,9 +88,10 @@ export class NodeClient extends BaseClient {
       if (url.startsWith(client.dsn.endpoint)) return original(input, init);
       const method = init?.method ?? request?.method ?? 'GET';
       const started = Date.now();
-      const scope = client['currentScope']();
-      const traceId = scope.trace_id ?? eventId();
-      scope.trace_id = traceId;
+      // Inside a request, outgoing calls continue the request's trace. Outside one, each call starts its own
+      // trace so unrelated background work is never linked together.
+      const requestScope = requestScopes.getStore();
+      const traceId = requestScope ? (requestScope.trace_id ??= eventId()) : eventId();
       const headers = new Headers(init?.headers ?? request?.headers);
       if (!headers.has('traceparent')) headers.set('traceparent', `00-${traceId}-${eventId().slice(0, 16)}-01`);
       try {

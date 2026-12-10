@@ -74,6 +74,12 @@ const migrations: Migration[] = [
       'CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id)',
     ],
   },
+  {
+    id: 5,
+    name: 'sessions_started_at',
+    // Crash-free rates only look at recent sessions.
+    statements: ['CREATE INDEX IF NOT EXISTS sessions_project_started ON sessions(project_id,started_at)'],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

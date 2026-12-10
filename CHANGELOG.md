@@ -27,6 +27,12 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - The AI diagnostic pack adds surrounding source lines, a profile of the latest 128 events, related events in the same trace, and commit information.
 - The agent supports per-project repositories, verification commands, run quotas, idempotent jobs, recovery of stuck jobs, and a GitHub Actions fix template.
 - Hourly aggregate stat buckets, a shared SQLite/Postgres write implementation, and automatic column migrations for older databases.
+- The issues page shows a chart of events per hour for the last 7 days, with hover and keyboard readouts and a daily totals table.
+- The SDK option `maxDuplicatesPerMinute` drops identical errors beyond a per-minute limit (10 by default in the browser, off in Node.js), so error loops cannot flood the server.
+- Source maps are resolved per script with debug IDs from `debug_meta.images`. The browser SDK reports the debug IDs injected by build tools such as `sentry-cli sourcemaps inject`, and Sentry SDK events keep theirs.
+- Sentry envelopes and native ingest accept br and deflate compression in addition to gzip.
+- `TRACESPIDER_SESSIONS_PER_MINUTE` sets a separate rate limit for Release Health sessions (default 6000 per minute per project per instance).
+- `npm run bench` measures ingest throughput, and `npm test` now runs core, SDK, and server tests, including in CI.
 
 ### Changed
 
@@ -44,10 +50,19 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - The SDK uses gzip when available, and splits `sendBeacon` payloads by size when the browser page unloads.
 - Node.js request error handling can recover the scope from the request object, which lowers the risk of mixing up users when async context is lost.
 - `/api/v1/artifacts/:projectId/:release/:name` is now the recommended source map upload URL.
+- Ingest is much faster: all events of a request are written in one batch instead of one at a time, and alerts use the stored issue state without reading it back. On a laptop, HTTP ingest went from about 650 to about 9,000–13,000 events per second, and a 20-event request from about 600 ms to about 30–40 ms.
+- Grouping no longer depends on build hashes in file names (Vite, webpack, Next.js), the host that served the script, minified function names, or whether source context is attached, so new deploys and late source map uploads no longer create new issues. Existing issues move to the new fingerprint when their next event arrives.
+- Trace IDs: in the browser, errors and requests on the same page view share a trace ID; in Node.js, each request has its own trace and calls outside a request start a new one.
+- The Node.js SDK captures up to 50 stack frames instead of V8's default of 10.
+- OTLP logs only become events when they carry an exception or have a severity of ERROR or higher. Severities follow the OTLP severity number, and the record's trace ID is kept.
+- The crash-free session rate covers sessions started in the last 7 days.
+- When events cannot be stored, ingest answers `503` with `Retry-After` so SDKs retry, instead of `202` with the events listed as rejected.
+- The agent command examples pass `--permission-mode acceptEdits` so Claude Code can edit files when run non-interactively.
 
 ### Deprecated
 
 - `TRACESPIDER_API_TOKEN` is deprecated. It is kept only as a full-access token and setup code for older deployments. Migrate to API tokens.
+- The event-level `debug_id` field is deprecated in favor of `debug_meta.images`. The server only applies it when every frame comes from the same file.
 
 ### Removed
 
@@ -65,6 +80,16 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Fixed anonymous async frames, Windows path parsing, and source maps marking dependency code as application code.
 - Fixed Fastify's default JSON parser failing to read gzipped SDK requests, and limited the decompressed size.
 - Fixed routing for source maps with root file names and nested paths.
+- Fixed events sent with `navigator.sendBeacon` when a page is hidden or closed being rejected and lost.
+- Fixed Sentry browser SDKs, which authenticate with `?sentry_key=`, being rejected with 401.
+- Fixed Sentry envelopes with attachments or other length-prefixed items being parsed incorrectly, and a malformed event item failing the whole envelope.
+- Fixed Node.js crash events being lost on exit when `beforeSend` is set: `flush()` now waits for events that are still in `beforeSend`.
+- Fixed the SDK sending new batches during a `Retry-After` or backoff period.
+- Fixed unrelated errors sharing a trace ID after any outgoing request, which mixed unrelated events into "related events on the same trace".
+- Fixed redaction hiding ordinary fields such as `className`, `businessName`, and `tokenizer`, and `request.query_string` being rewritten into a full URL.
+- Fixed one event-level debug ID being applied to frames from every bundle, which mapped multi-chunk apps to the wrong source.
+- Fixed spike alerts being skipped when a batch moved an issue's event count past a threshold.
+- Fixed `examples/github-autofix.yml` calling a nonexistent API path.
 
 ### Security
 
@@ -79,6 +104,8 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Agent prompts wrap untrusted error logs in random boundary markers and forbid running commands or visiting URLs found in them.
 - Session, Sentry, and OTLP ingest all enforce the project's allowed origins.
 - Automatic agent runs add a heuristic filter for external errors, a minimum event count, and an hourly quota, which lowers the risk of prompt injection and error storms.
+- Session ingest is rate-limited, and the server's caches of alert cooldowns and missing source maps are bounded, so events with random issue or release names can no longer grow server memory without limit.
+- `examples/github-autofix.yml` passes the dispatch payload through environment variables and validates it, instead of interpolating it into the shell script, and keeps telemetry files out of the repository.
 
 ## [0.1.0] - 2026-12-10
 

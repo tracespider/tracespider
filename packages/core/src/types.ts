@@ -31,6 +31,14 @@ export interface Breadcrumb {
   data?: JsonObject;
 }
 
+/** Links one script file to the debug ID of its source map. Same shape as Sentry's `debug_meta.images` entries. */
+export interface DebugImage {
+  type: 'sourcemap';
+  /** The script URL exactly as it appears in the stack frames' `abs_path`. */
+  code_file: string;
+  debug_id: string;
+}
+
 export interface TraceSpiderEvent {
   event_id: string;
   timestamp: string;
@@ -40,7 +48,13 @@ export interface TraceSpiderEvent {
   logger?: string;
   release?: string;
   commit?: string;
+  /**
+   * @deprecated A page usually loads several bundles with different debug IDs. Use `debug_meta.images`.
+   * The server only applies this value when every frame comes from the same script file.
+   */
   debug_id?: string;
+  /** Per-file source map debug IDs. */
+  debug_meta?: { images: DebugImage[] };
   environment: string;
   server_name?: string;
   transaction?: string;

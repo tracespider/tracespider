@@ -26,6 +26,12 @@ export interface ClientOptions {
   enabled?: boolean;
   debug?: boolean;
   denyKeys?: string[];
+  /**
+   * Maximum number of identical events (same level, type, message, and throw location) sent per minute.
+   * Protects against error loops. Defaults to 10 in the browser and no limit in Node.js, where identical
+   * errors usually come from different users.
+   */
+  maxDuplicatesPerMinute?: number;
   beforeSend?: (event: TraceSpiderEvent) => TraceSpiderEvent | null | Promise<TraceSpiderEvent | null>;
   transport?: Transport;
 }
@@ -65,6 +71,12 @@ export abstract class BaseClient {
   private flushing?: Promise<void>;
   private transport: Transport;
   private attempts = new WeakMap<TraceSpiderEvent, number>();
+  /** Events still running through sanitization and `beforeSend`. */
+  private preparing = new Set<Promise<void>>();
+  /** No request is sent before this time after a 429, a 5xx, or a network error. */
+  private retryAt = 0;
+  private duplicates = new Map<string, { started: number; count: number }>();
+  protected defaultMaxDuplicatesPerMinute = Infinity;
 
   constructor(options: ClientOptions) {
     this.options = options;
@@ -115,8 +127,33 @@ export abstract class BaseClient {
       ...partial,
       event_id: id,
     };
-    void this.prepareAndQueue(event);
+    if (this.isDuplicateBurst(event)) return id;
+    const task = this.prepareAndQueue(event);
+    this.preparing.add(task);
+    void task.finally(() => this.preparing.delete(task));
     return id;
+  }
+
+  private isDuplicateBurst(event: TraceSpiderEvent): boolean {
+    const limit = this.options.maxDuplicatesPerMinute ?? this.defaultMaxDuplicatesPerMinute;
+    if (!Number.isFinite(limit)) return false;
+    const exception = event.exception?.values.at(-1);
+    const frame = exception?.stacktrace?.frames.at(-1);
+    const key = exception
+      ? `${event.level}|${exception.type}|${exception.value}|${frame?.abs_path ?? frame?.filename ?? ''}:${frame?.lineno ?? ''}:${frame?.colno ?? ''}`
+      : `${event.level}|${event.message ?? ''}`;
+    const now = Date.now();
+    const entry = this.duplicates.get(key);
+    if (!entry || now - entry.started >= 60_000) {
+      if (this.duplicates.size >= 200) {
+        for (const [item, value] of this.duplicates) if (now - value.started >= 60_000) this.duplicates.delete(item);
+        if (this.duplicates.size >= 200) this.duplicates.clear();
+      }
+      this.duplicates.set(key, { started: now, count: 1 });
+      return limit < 1;
+    }
+    entry.count++;
+    return entry.count > limit;
   }
 
   private async prepareAndQueue(input: TraceSpiderEvent): Promise<void> {
@@ -127,20 +164,37 @@ export abstract class BaseClient {
       this.queue.push(event);
       const max = this.options.maxQueueSize ?? 30;
       if (this.queue.length > max) this.queue.splice(0, this.queue.length - max);
-      if (this.queue.length >= 20) await this.flush();
+      if (this.queue.length >= 20) void this.sendBatch();
       else this.scheduleFlush();
     } catch (error) { this.log(error); }
   }
 
   private scheduleFlush(delay = 1500): void {
     if (this.timer) return;
-    this.timer = setTimeout(() => { this.timer = undefined; void this.flush(); }, delay);
+    this.timer = setTimeout(() => { this.timer = undefined; void this.sendBatch(); }, delay);
     if (typeof this.timer === 'object' && 'unref' in this.timer) this.timer.unref();
   }
 
+  /**
+   * Sends everything that is queued, including events still in `beforeSend`. Stops early while the server has
+   * asked the SDK to back off, or when a send fails; those events stay queued for the scheduled retry.
+   */
   async flush(): Promise<void> {
+    await Promise.allSettled([...this.preparing]);
+    for (;;) {
+      if (this.flushing) { await this.flushing; continue; }
+      if (!this.queue.length || Date.now() < this.retryAt) return;
+      const before = this.queue.length;
+      await this.sendBatch();
+      if (this.queue.length >= before) return;
+    }
+  }
+
+  private async sendBatch(): Promise<void> {
     if (this.flushing) return this.flushing;
     if (!this.queue.length) return;
+    const wait = this.retryAt - Date.now();
+    if (wait > 0) { this.scheduleFlush(wait); return; }
     const events = this.queue.splice(0, 20);
     this.flushing = this.transport.send(events, this.dsn)
       .catch((error: unknown) => {
@@ -152,6 +206,7 @@ export abstract class BaseClient {
           const delay = error instanceof TransportError && error.retryAfterMs != null
             ? error.retryAfterMs
             : Math.min(30_000, 1000 * 2 ** (this.attempts.get(retryEvents[0]) ?? 1));
+          this.retryAt = Date.now() + delay;
           this.scheduleFlush(delay);
         }
         this.log(error);
@@ -168,11 +223,8 @@ export abstract class BaseClient {
 
   async close(): Promise<void> {
     if (this.timer) clearTimeout(this.timer);
-    while (this.queue.length) {
-      const before = this.queue.length;
-      await this.flush();
-      if (this.queue.length >= before) break;
-    }
+    this.timer = undefined;
+    await this.flush();
   }
 
   protected log(error: unknown): void { if (this.options.debug) console.warn('[tracespider]', error); }

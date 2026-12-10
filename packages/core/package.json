@@ -17,6 +17,7 @@
   "bugs": { "url": "https://github.com/tracespider/tracespider/issues" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
     "prepack": "npm run build"
   },
   "keywords": ["error-monitoring", "observability", "tracespider"],
