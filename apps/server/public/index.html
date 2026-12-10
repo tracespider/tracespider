@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Watchlight · Error intelligence</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <a class="brand" href="/"><span class="mark">W</span><span>watchlight<small>ERROR INTELLIGENCE</small></span></a>
+      <nav>
+        <button class="nav active" data-view="issues">Issues <span id="nav-count"></span></button>
+        <button class="nav" data-view="setup">接入与设置</button>
+      </nav>
+      <div class="aside-bottom"><span class="status-dot"></span> Self-hosted · AI ready</div>
+    </aside>
+    <main>
+      <header>
+        <div><p class="eyebrow">OBSERVABILITY WORKSPACE</p><h1 id="page-title">Issues</h1></div>
+        <div class="header-actions"><select id="project-select" aria-label="选择项目"></select><button id="new-project" class="secondary">新建项目</button><button id="logout" class="icon-button" title="退出">退出</button></div>
+      </header>
+      <section id="auth" class="auth-card">
+        <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>进入你的监控空间</h2><p>输入服务端 <code>WATCHLIGHT_API_TOKEN</code>。令牌只保存在当前标签页。</p>
+        <form id="auth-form"><input id="token" type="password" value="watchlight-dev" autocomplete="off" required><button>连接</button></form>
+        <p id="auth-error" class="error-text"></p>
+      </section>
+      <section id="app" hidden>
+        <div id="issues-view">
+          <div class="metrics" id="metrics"></div>
+          <div class="toolbar"><div class="filters" id="status-filters"><button class="active" data-status="unresolved">未解决</button><button data-status="resolved">已解决</button><button data-status="all">全部</button></div><input id="search" type="search" placeholder="搜索错误、函数或文件…"></div>
+          <div class="issue-table"><div class="issue-head"><span>ISSUE</span><span>EVENTS</span><span>USERS</span><span>LAST SEEN</span></div><div id="issue-list"><div class="empty">正在加载…</div></div></div>
+        </div>
+        <div id="detail-view" hidden></div>
+        <div id="setup-view" hidden></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="project-dialog"><form id="project-form"><div class="dialog-head"><h2>创建项目</h2><button type="button" class="icon-button" id="close-dialog">关闭</button></div><label>项目名称<input name="name" placeholder="例如：checkout-web" required maxlength="128"></label><label>允许来源（可选，逗号分隔）<input name="origins" placeholder="https://app.example.com"></label><div class="dialog-actions"><button type="button" class="secondary" id="cancel-project">取消</button><button>创建并获取 DSN</button></div></form></dialog>
+  <div id="toast" role="status"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "name": "@watchlight/agent",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "dependencies": { "@watchlight/core": "0.1.0" },
+  "scripts": { "build": "tsc -p tsconfig.json" }
+}

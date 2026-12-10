@@ -1,0 +1,22 @@
+{
+  "name": "watchlight",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight, AI-ready error monitoring",
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": {
+    "build": "npm run build -w @watchlight/core && npm run build -w @watchlight/sdk && npm run build -w @watchlight/agent && npm run build -w @watchlight/server",
+    "dev": "npm run dev -w @watchlight/server",
+    "start": "node apps/server/dist/index.js",
+    "typecheck": "npm run build",
+    "demo": "node examples/node-demo.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  },
+  "license": "MIT"
+}

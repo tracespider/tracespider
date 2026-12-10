@@ -1,0 +1,124 @@
+export type Level = 'fatal' | 'error' | 'warning' | 'info' | 'debug';
+export type JsonObject = Record<string, unknown>;
+
+export interface StackFrame {
+  filename?: string;
+  function?: string;
+  lineno?: number;
+  colno?: number;
+  abs_path?: string;
+  in_app?: boolean;
+  context_line?: string;
+  pre_context?: string[];
+  post_context?: string[];
+}
+
+export interface ExceptionValue {
+  type: string;
+  value: string;
+  stacktrace?: { frames: StackFrame[] };
+  rawStack?: string;
+  mechanism?: { type: string; handled: boolean };
+}
+
+export interface Breadcrumb {
+  timestamp: string;
+  category: string;
+  type?: 'navigation' | 'http' | 'user' | 'console' | 'error' | 'default';
+  level?: Level;
+  message: string;
+  data?: JsonObject;
+}
+
+export interface WatchlightEvent {
+  event_id: string;
+  timestamp: string;
+  platform: 'javascript' | 'node' | 'other';
+  level: Level;
+  message?: string;
+  logger?: string;
+  release?: string;
+  environment: string;
+  server_name?: string;
+  transaction?: string;
+  session_id?: string;
+  trace_id?: string;
+  sdk: { name: string; version: string };
+  user?: JsonObject & { id?: string; email?: string; username?: string; ip_address?: string };
+  tags: Record<string, string>;
+  contexts: Record<string, JsonObject>;
+  extra?: JsonObject;
+  request?: {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string>;
+    query_string?: string | JsonObject;
+    data?: unknown;
+    env?: JsonObject;
+  };
+  breadcrumbs: Breadcrumb[];
+  exception?: { values: ExceptionValue[] };
+  fingerprint?: string[];
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  public_key: string;
+  created_at: string;
+  settings: {
+    allowedOrigins?: string[];
+    sampleRate?: number;
+    alertWebhook?: { url: string; secret?: string; triggers?: Array<'new' | 'regression'> };
+    autoAgent?: boolean;
+  };
+}
+
+export interface Issue {
+  id: string;
+  project_id: string;
+  fingerprint: string;
+  title: string;
+  culprit: string;
+  level: Level;
+  status: 'unresolved' | 'resolved' | 'ignored';
+  first_seen: string;
+  last_seen: string;
+  event_count: number;
+  affected_users: number;
+  last_event_id: string;
+  first_release?: string;
+  last_release?: string;
+  environment?: string;
+}
+
+export interface StoredEvent extends WatchlightEvent {
+  project_id: string;
+  issue_id: string;
+  received_at: string;
+}
+
+export interface IssueFilters {
+  status?: 'unresolved' | 'resolved' | 'ignored' | 'all';
+  query?: string;
+  release?: string;
+  environment?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AgentRun {
+  id: string;
+  project_id: string;
+  issue_id: string;
+  event_id: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  trigger: 'manual' | 'auto';
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
+  branch?: string;
+  pr_url?: string;
+  error?: string;
+  output?: string;
+}
