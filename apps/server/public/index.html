@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -13,86 +13,86 @@
       <a class="brand" href="/"><span class="mark">T</span><span>TraceSpider<small>ERROR INTELLIGENCE</small></span></a>
       <nav id="main-nav">
         <button class="nav active" data-view="issues">Issues <span id="nav-count"></span></button>
-        <button class="nav" data-view="setup">接入与设置</button>
-        <button class="nav" data-view="account">账号安全</button>
+        <button class="nav" data-view="setup">Setup</button>
+        <button class="nav" data-view="account">Account security</button>
         <button class="nav" data-view="tokens">API Token</button>
-        <button class="nav" data-view="members" data-permission="member:manage">成员</button>
-        <button class="nav" data-view="audit" data-permission="member:manage">审计日志</button>
+        <button class="nav" data-view="members" data-permission="member:manage">Members</button>
+        <button class="nav" data-view="audit" data-permission="member:manage">Audit log</button>
       </nav>
       <div class="aside-bottom"><span class="status-dot"></span> <span id="whoami">Self-hosted · AI ready</span></div>
     </aside>
     <main>
       <header>
         <div><p class="eyebrow">OBSERVABILITY WORKSPACE</p><h1 id="page-title">TraceSpider</h1></div>
-        <div class="header-actions"><select id="project-select" aria-label="选择项目"></select><button id="new-project" class="secondary" data-permission="project:write">新建项目</button><button id="logout" class="icon-button" title="退出登录">退出</button></div>
+        <div class="header-actions"><select id="project-select" aria-label="Select project"></select><button id="new-project" class="secondary" data-permission="project:write">New project</button><button id="logout" class="icon-button" title="Sign out">Sign out</button></div>
       </header>
 
       <section id="auth" class="auth-card" hidden>
         <div id="auth-setup" hidden>
-          <p class="eyebrow">FIRST RUN</p><h2>创建所有者账号</h2>
-          <p>在服务端启动日志中找到初始化码（形如 <code>ABCD-EFGH-…</code>）。从旧版本升级时，也可以填写原来的 <code>TRACESPIDER_API_TOKEN</code>。</p>
+          <p class="eyebrow">FIRST RUN</p><h2>Create the owner account</h2>
+          <p>Find the setup code (like <code>ABCD-EFGH-…</code>) in the server startup log. If you are upgrading from an earlier version, you can also enter your existing <code>TRACESPIDER_API_TOKEN</code>.</p>
           <form id="setup-form" class="stack-form">
-            <label>初始化码<input name="setupCode" autocomplete="off" required></label>
-            <label>名字<input name="name" autocomplete="name" required maxlength="100"></label>
-            <label>邮箱<input name="email" type="email" autocomplete="email" required></label>
-            <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-            <button>创建并登录</button>
+            <label>Setup code<input name="setupCode" autocomplete="off" required></label>
+            <label>Name<input name="name" autocomplete="name" required maxlength="100"></label>
+            <label>Email<input name="email" type="email" autocomplete="email" required></label>
+            <label>Password (at least 8 characters)<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>Create and sign in</button>
           </form>
         </div>
         <div id="auth-login" hidden>
-          <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>登录 TraceSpider</h2>
-          <div class="alt-login" id="alt-login" hidden><a class="button-link" id="sso-login" href="/api/v1/auth/oidc/start" hidden></a><button type="button" class="secondary" id="passkey-login" hidden>使用通行密钥（Passkey）登录</button></div>
+          <p class="eyebrow">PRIVATE BY DEFAULT</p><h2>Sign in to TraceSpider</h2>
+          <div class="alt-login" id="alt-login" hidden><a class="button-link" id="sso-login" href="/api/v1/auth/oidc/start" hidden></a><button type="button" class="secondary" id="passkey-login" hidden>Sign in with a passkey</button></div>
           <form id="login-form" class="stack-form">
-            <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
-            <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
-            <button>登录</button>
+            <label>Email<input name="email" type="email" autocomplete="username" required></label>
+            <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+            <button>Sign in</button>
           </form>
-          <p class="issue-meta" id="forgot-hint">忘记密码时，请管理员在服务器上运行 <code>tracespider user reset-password --email 你的邮箱</code>。</p>
-          <button type="button" class="back" id="forgot-link" hidden>忘记密码？</button>
+          <p class="issue-meta" id="forgot-hint">Forgot your password? Ask an administrator to run <code>tracespider user reset-password --email you@example.com</code> on the server.</p>
+          <button type="button" class="back" id="forgot-link" hidden>Forgot password?</button>
         </div>
         <div id="auth-forgot" hidden>
-          <p class="eyebrow">PASSWORD RESET</p><h2>找回密码</h2>
-          <p>输入账号邮箱。如果该邮箱有账号，你会收到一封带重置链接的邮件，链接 1 小时内有效。</p>
+          <p class="eyebrow">PASSWORD RESET</p><h2>Reset your password</h2>
+          <p>Enter your account email. If an account exists for it, you will receive an email with a reset link that is valid for 1 hour.</p>
           <form id="forgot-form" class="stack-form">
-            <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
-            <button>发送重置邮件</button>
+            <label>Email<input name="email" type="email" autocomplete="username" required></label>
+            <button>Send reset email</button>
           </form>
-          <p id="forgot-done" class="issue-meta" hidden>如果该邮箱有账号，重置邮件已经发出。请检查收件箱和垃圾邮件文件夹。</p>
-          <button type="button" class="back" id="forgot-back">← 返回登录</button>
+          <p id="forgot-done" class="issue-meta" hidden>If an account exists for that email, a reset email is on its way. Check your inbox and spam folder.</p>
+          <button type="button" class="back" id="forgot-back">← Back to sign in</button>
         </div>
         <div id="auth-reset" hidden>
-          <p class="eyebrow">PASSWORD RESET</p><h2>设置新密码</h2>
-          <p>设置后，所有设备上的登录都会失效，需要用新密码重新登录。已开启的两步验证保持不变。</p>
+          <p class="eyebrow">PASSWORD RESET</p><h2>Set a new password</h2>
+          <p>This signs you out on every device, and you will need to sign in again with the new password. Two-factor authentication stays on if you enabled it.</p>
           <form id="reset-form" class="stack-form">
             <input type="email" name="username" autocomplete="username" hidden>
-            <label>新密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-            <button>重置密码</button>
+            <label>New password (at least 8 characters)<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>Reset password</button>
           </form>
         </div>
         <div id="auth-mfa" hidden>
-          <p class="eyebrow">TWO-FACTOR</p><h2>两步验证</h2>
-          <p>输入身份验证器 App 中的 6 位动态码。手机不在身边时，可以输入一个恢复码。</p>
+          <p class="eyebrow">TWO-FACTOR</p><h2>Two-factor authentication</h2>
+          <p>Enter the 6-digit code from your authenticator app. If you don't have your phone, enter a recovery code instead.</p>
           <form id="mfa-form" class="stack-form">
-            <label>验证码或恢复码<input name="code" autocomplete="one-time-code" inputmode="text" required maxlength="16"></label>
-            <button>验证</button>
+            <label>Code or recovery code<input name="code" autocomplete="one-time-code" inputmode="text" required maxlength="16"></label>
+            <button>Verify</button>
           </form>
-          <button type="button" class="back" id="mfa-cancel">← 返回登录</button>
+          <button type="button" class="back" id="mfa-cancel">← Back to sign in</button>
         </div>
         <div id="auth-invite" hidden>
-          <p class="eyebrow">INVITATION</p><h2>加入 TraceSpider</h2>
+          <p class="eyebrow">INVITATION</p><h2>Join TraceSpider</h2>
           <p id="invite-info"></p>
-          <div class="alt-login" id="invite-sso" hidden><a class="button-link" href="/api/v1/auth/oidc/start"></a><p class="issue-meta">请使用被邀请的邮箱登录身份提供方。</p></div>
+          <div class="alt-login" id="invite-sso" hidden><a class="button-link" href="/api/v1/auth/oidc/start"></a><p class="issue-meta">Sign in to the identity provider with the email address that was invited.</p></div>
           <form id="invite-form" class="stack-form">
-            <label>名字<input name="name" autocomplete="name" required maxlength="100"></label>
-            <label>设置密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-            <button>创建账号</button>
+            <label>Name<input name="name" autocomplete="name" required maxlength="100"></label>
+            <label>Choose a password (at least 8 characters)<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <button>Create account</button>
           </form>
         </div>
         <div id="auth-force-2fa" hidden>
-          <p class="eyebrow">REQUIRED</p><h2>请先开启两步验证</h2>
-          <p>管理员要求所有成员开启两步验证。完成设置后即可进入。</p>
+          <p class="eyebrow">REQUIRED</p><h2>Turn on two-factor authentication</h2>
+          <p>An administrator requires all members to use two-factor authentication. Finish setting it up to continue.</p>
           <div id="force-2fa-body"></div>
-          <button type="button" class="back" id="force-2fa-logout">退出登录</button>
+          <button type="button" class="back" id="force-2fa-logout">Sign out</button>
         </div>
         <p id="auth-error" class="error-text"></p>
       </section>
@@ -100,8 +100,8 @@
       <section id="app" hidden>
         <div id="issues-view">
           <div class="metrics" id="metrics"></div>
-          <div class="toolbar"><div class="filters" id="status-filters"><button class="active" data-status="unresolved">未解决</button><button data-status="resolved">已解决</button><button data-status="all">全部</button></div><input id="search" type="search" placeholder="搜索错误、函数或文件…"></div>
-          <div class="issue-table"><div class="issue-head"><span>ISSUE</span><span>EVENTS</span><span>USERS</span><span>LAST SEEN</span></div><div id="issue-list"><div class="empty">正在加载…</div></div></div>
+          <div class="toolbar"><div class="filters" id="status-filters"><button class="active" data-status="unresolved">Unresolved</button><button data-status="resolved">Resolved</button><button data-status="all">All</button></div><input id="search" type="search" placeholder="Search errors, functions, or files…"></div>
+          <div class="issue-table"><div class="issue-head"><span>ISSUE</span><span>EVENTS</span><span>USERS</span><span>LAST SEEN</span></div><div id="issue-list"><div class="empty">Loading…</div></div></div>
         </div>
         <div id="detail-view" hidden></div>
         <div id="setup-view" hidden></div>
@@ -112,8 +112,8 @@
       </section>
     </main>
   </div>
-  <dialog id="project-dialog"><form id="project-form"><div class="dialog-head"><h2>创建项目</h2><button type="button" class="icon-button" id="close-dialog">关闭</button></div><label>项目名称<input name="name" placeholder="例如：checkout-web" required maxlength="128"></label><label>允许来源（可选，逗号分隔）<input name="origins" placeholder="https://app.example.com"></label><div class="dialog-actions"><button type="button" class="secondary" id="cancel-project">取消</button><button>创建并获取 DSN</button></div></form></dialog>
-  <dialog id="ask-dialog"><form id="ask-form" method="dialog"><div class="dialog-head"><h2 id="ask-title"></h2></div><p id="ask-text" class="issue-meta"></p><div id="ask-fields"></div><div class="dialog-actions"><button type="button" class="secondary" id="ask-cancel">取消</button><button id="ask-submit">确定</button></div></form></dialog>
+  <dialog id="project-dialog"><form id="project-form"><div class="dialog-head"><h2>Create project</h2><button type="button" class="icon-button" id="close-dialog">Close</button></div><label>Project name<input name="name" placeholder="e.g. checkout-web" required maxlength="128"></label><label>Allowed origins (optional, comma-separated)<input name="origins" placeholder="https://app.example.com"></label><div class="dialog-actions"><button type="button" class="secondary" id="cancel-project">Cancel</button><button>Create and get DSN</button></div></form></dialog>
+  <dialog id="ask-dialog"><form id="ask-form" method="dialog"><div class="dialog-head"><h2 id="ask-title"></h2></div><p id="ask-text" class="issue-meta"></p><div id="ask-fields"></div><div class="dialog-actions"><button type="button" class="secondary" id="ask-cancel">Cancel</button><button id="ask-submit">OK</button></div></form></dialog>
   <div id="toast" role="status"></div>
   <script type="module" src="/app.js"></script>
 </body>
