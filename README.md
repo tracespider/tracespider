@@ -11,7 +11,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
 - **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
-- **Integrations**: Native SDK, Sentry Envelope, OTLP/JSON Logs, and an MCP server for triage and fix actions.
+- **Integrations**: Native SDK, [Sentry SDKs](#sentry-sdks) (errors and sessions, by changing only the DSN), OTLP/JSON Logs, and an MCP server for triage and fix actions.
 - **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
 - **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issue search and sorting, per-issue charts and tag breakdowns, older events, stack traces, breadcrumbs, assignment and resolve options, AI log copy, and agent actions are served by the same process.
 - **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, scoped API tokens, an audit log, and a server-side CLI for recovery.
@@ -148,6 +148,21 @@ curl -X PUT "$TRACESPIDER_URL/api/v1/artifacts/$PROJECT_ID/web%401.4.0/assets/ap
 With SQLite, maps are stored gzip-compressed in `.tracespider/artifacts` by default. With Postgres, they are stored in the shared database by default. Parsed `TraceMap` objects are kept in a bounded LRU cache.
 
 The server reads the `debug_id` or `debugId` field from each uploaded map, so maps from other tools that inject debug IDs work too. The browser SDK reports one ID per script in `debug_meta.images`, and the server resolves every frame with the map of its own file, falling back to the release and path when no map matches. Events from Sentry SDKs carry the same `debug_meta`. The older event-level `debug_id` field is deprecated; the server only uses it when every frame comes from the same file.
+
+### Sentry SDKs
+
+Apps that already use a Sentry SDK can send their errors to TraceSpider without code changes beyond the DSN. Each project has a numeric ID (`ingest_id`, 1, 2, 3, … in creation order) because Sentry SDKs only accept DSNs that end in a number. The Setup page shows the Sentry DSN, and creating a project through the API returns it as `sentryDsn`:
+
+```ts
+import * as Sentry from '@sentry/browser';
+
+Sentry.init({
+  dsn: 'https://<public key>@tracespider.example.com/<ingest_id>',
+  release: 'web@1.0.0',
+});
+```
+
+The SDK posts to `/api/<ingest_id>/envelope/`; SDKs that predate envelopes post single events to `/api/<ingest_id>/store/`. If TraceSpider is served under a path, put it before the ID (`https://<key>@example.com/tracespider/<ingest_id>`). The server reads error events (exceptions, messages, tags, user, request, breadcrumbs, contexts, and `debug_meta` for [source maps](#source-maps)) and sessions, which count toward the crash-free session rate. A session that reports a crash stays crashed. Transactions, attachments, replays, and client reports are accepted and ignored. The `{{auto}}` IP address placeholder is not stored. When the project's rate limit is reached, the response includes `X-Sentry-Rate-Limits`, so the SDK pauses instead of retrying at once. The project's allowed origins (`settings.allowedOrigins`) and inbound filters apply as with the native SDK.
 
 ## Issue search
 
@@ -397,7 +412,7 @@ In SQLite mode, if `TRACESPIDER_SECRET_KEY` is not set, a `secret.key` file (mod
 
 Public deployments should be served over HTTPS; otherwise the session cookie cannot be marked `Secure`. When running behind Nginx, Caddy, or a load balancer:
 
-- Set `TRACESPIDER_PUBLIC_URL` to the URL browsers use. It is used for the DSN, invitation links, the CSRF origin check, and deciding whether cookies are `Secure`.
+- Set `TRACESPIDER_PUBLIC_URL` to the URL browsers use. It is used for the DSNs, invitation links, the CSRF origin check, and deciding whether cookies are `Secure`.
 - Set `TRACESPIDER_TRUST_PROXY`. Otherwise every request appears to come from the proxy's IP, and rate limits apply to the proxy. Accepted values are `true` (trust all proxy headers), a hop count such as `1`, or a comma-separated list of proxy IPs/CIDRs. **Don't enable it without a proxy**, or clients can spoof `X-Forwarded-For` to bypass rate limits.
 
 ### Horizontal scaling: Postgres
@@ -417,7 +432,7 @@ Common environment variables:
 |---|---|---|
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP listener |
 | `TRACESPIDER_DATABASE_URL` | `.tracespider/tracespider.db` | SQLite file or Postgres URL |
-| `TRACESPIDER_PUBLIC_URL` | Request origin | Public URL used for the DSN, invitation links, CSRF checks, and secure cookies; required behind a reverse proxy |
+| `TRACESPIDER_PUBLIC_URL` | Request origin | Public URL used for the DSNs, invitation links, CSRF checks, and secure cookies; required behind a reverse proxy |
 | `TRACESPIDER_SECRET_KEY` | SQLite: auto-generated `secret.key` | Encrypts two-factor secrets and derives the setup code; at least 32 characters. Required for Postgres in production, and must be the same on every instance |
 | `TRACESPIDER_SECRET_KEY_FILE` | `secret.key` in the database directory | Location of the key file when `TRACESPIDER_SECRET_KEY` is not set |
 | `TRACESPIDER_TRUST_PROXY` | Off | Trust forwarded IP/protocol headers: `true`, a hop count, or a list of proxy IPs/CIDRs |
@@ -459,9 +474,12 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `POST /api/v1/auth/passkey/options|verify`: Passkey sign-in. `GET/POST /api/v1/auth/passkeys`, `POST /api/v1/auth/passkeys/options`, `DELETE /api/v1/auth/passkeys/:id`: Manage your own passkeys (session only).
 - `GET/PATCH /api/v1/instance/settings`, `POST /api/v1/instance/email/test`: Instance security policy, email status, and test email (owner).
 - `POST /api/v1/:projectId/events`: A single event or `{events:[...]}` (up to 100), with the `X-TraceSpider-Key` header or `?public_key=`. The body may be `application/json` or JSON sent as `text/plain` (what `navigator.sendBeacon` uses), compressed with gzip, br, or deflate. All events of a request are written in one batch. If they cannot be stored, the response is `503` with `Retry-After`, and SDKs retry.
-- `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, authenticated with `X-Sentry-Auth` or the `?sentry_key=` query parameter that Sentry browser SDKs use; gzip, br, and deflate supported. Event items are ingested; attachments, sessions, transactions, and client reports are skipped.
+- `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, authenticated with `X-Sentry-Auth` or the `?sentry_key=` query parameter that Sentry browser SDKs use; gzip, br, and deflate supported. Event and session items are ingested; attachments, transactions, replays, and client reports are skipped. See [Sentry SDKs](#sentry-sdks).
+- `POST /api/:projectId/store/`: A single Sentry event as JSON, for older Sentry SDKs, with the same authentication.
 - `POST /v1/logs`: OTLP/JSON Logs, with `X-TraceSpider-Key`; Protobuf is not supported. Only records with an `exception.*` attribute or a severity of ERROR or higher become events (the response reports the rest as `filtered`). Severities follow `severityNumber`, falling back to `severityText`, and the record's `traceId` links the event to its trace.
 - `POST /api/v1/:projectId/sessions`: Release Health session counts. The crash-free rate covers sessions started in the last 7 days.
+
+Ingest endpoints accept the project ID or its numeric `ingest_id` as `:projectId`, and allow cross-origin requests; other endpoints don't.
 - `POST /api/mcp`: MCP Streamable HTTP JSON-RPC.
 - `GET/POST /api/v1/projects`, `PATCH /api/v1/projects/:id`: Project management.
 - `GET /api/v1/projects/:id/stats`: Summary metrics.
@@ -498,4 +516,4 @@ npm run bench   # Ingest throughput through the HTTP route, in process, on a tem
 TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
+`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, events and sessions sent by the Sentry SDK client from `@sentry/core`, the legacy Sentry store endpoint, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.

@@ -20,7 +20,7 @@ import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
 import { RateLimiter } from './rate-limit.js';
 import { SearchError } from './search.js';
-import { parseSentryEnvelope } from './sentry.js';
+import { fromSentryEvent, parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
 import { createStore, type IngestResult, type Store } from './storage.js';
 import type { IssueChange } from './store.js';
@@ -149,6 +149,13 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!value) { await reply.code(404).send({ error: 'Project not found' }); return undefined; }
     return value;
   };
+  /** Ingest endpoints also accept the numeric project ID that Sentry SDK DSNs end with. */
+  const ingestProject = async (request: FastifyRequest, reply: FastifyReply): Promise<Project | undefined> => {
+    const { projectId } = request.params as { projectId: string };
+    const value = await store.getProjectForIngest(projectId);
+    if (!value) { await reply.code(404).send({ error: 'Project not found' }); return undefined; }
+    return value;
+  };
 
   const afterIngest = async (current: Project, event: TraceSpiderEvent, result: IngestResult, request: FastifyRequest, frequencyChecked: Set<string>) => {
     const issue = result.issue;
@@ -224,7 +231,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
 
   app.addHook('onRequest', async (request, reply) => {
-    if (/(?:events|envelope|sessions)/.test(request.url) && request.method !== 'GET') {
+    if (INGEST_PATH.test(request.url) && request.method !== 'GET') {
       reply.header('access-control-allow-origin', request.headers.origin ?? '*');
       reply.header('access-control-allow-headers', 'content-type,content-encoding,x-tracespider-key,x-sentry-auth');
       reply.header('access-control-allow-methods', 'POST,OPTIONS');
@@ -252,7 +259,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.options('/api/v1/:projectId/envelope', async (_request, reply) => reply.code(204).send());
   app.options('/api/:projectId/envelope/', async (_request, reply) => reply.code(204).send());
   app.post('/api/v1/:projectId/sessions', async (request, reply) => {
-    const current = await project(request, reply); if (!current) return;
+    const current = await ingestProject(request, reply); if (!current) return;
     const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
     if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
@@ -265,7 +272,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
 
   app.post('/api/v1/:projectId/events', async (request, reply) => {
-    const current = await project(request, reply);
+    const current = await ingestProject(request, reply);
     if (!current) return;
     const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
     if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
@@ -307,26 +314,49 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     return { partialSuccess: {}, accepted: results.length, filtered: parsed.skipped + parsed.events.length - events.length };
   });
 
-  const sentryIngest = async (request: FastifyRequest, reply: FastifyReply) => {
-    const current = await project(request, reply); if (!current) return;
+  const sentryKey = (request: FastifyRequest) => {
     const query = request.query as { public_key?: string; sentry_key?: string };
-    const sentryAuth = String(request.headers['x-sentry-auth'] ?? '');
-    const key = /sentry_key=([^,\s]+)/.exec(sentryAuth)?.[1] ?? request.headers['x-tracespider-key'] ?? query.sentry_key ?? query.public_key;
-    if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
-    if (!Buffer.isBuffer(request.body) && typeof request.body !== 'string') return reply.code(400).send({ error: 'Envelope body is required' });
-    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
-    const parsed = parseSentryEnvelope(request.body);
-    if (parsed.length > 100) return reply.code(400).send({ error: 'Envelope must contain at most 100 events' });
-    // Envelopes that carry only sessions, transactions, or client reports are accepted and ignored.
-    if (parsed.length && !limiter.allow(current.id, parsed.length)) return reply.code(429).header('retry-after', '60').send({ error: 'Project ingest rate limit exceeded' });
+    const sentryAuth = String(request.headers['x-sentry-auth'] ?? request.headers.authorization ?? '');
+    return /sentry_key=([^,\s]+)/.exec(sentryAuth)?.[1] ?? request.headers['x-tracespider-key'] ?? query.sentry_key ?? query.public_key;
+  };
+  const storeSentryEvents = async (current: Project, inputs: TraceSpiderEvent[], request: FastifyRequest, reply: FastifyReply) => {
+    if (inputs.length && !limiter.allow(current.id, inputs.length)) {
+      reply.code(429).header('retry-after', '60').header('x-sentry-rate-limits', '60::project');
+      return { error: 'Project ingest rate limit exceeded' };
+    }
     const events: TraceSpiderEvent[] = [];
-    for (const input of parsed) {
+    for (const input of inputs) {
       try { const event = sanitizeEvent(parseEvent(input)); if (keepEvent(current, event)) events.push(event); } catch { /* Skip invalid events like the native endpoint does. */ }
     }
-    let results: IngestResult[];
-    try { results = await ingestEvents(current, events, request); } catch (error) { return ingestUnavailable(error, request, reply); }
-    return { id: results[0]?.eventId, accepted: results.length };
+    try { return await ingestEvents(current, events, request); } catch (error) { ingestUnavailable(error, request, reply); return undefined; }
   };
+  const sentryIngest = async (request: FastifyRequest, reply: FastifyReply) => {
+    const current = await ingestProject(request, reply); if (!current) return;
+    if (!safeEqual(String(sentryKey(request) ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
+    if (!Buffer.isBuffer(request.body) && typeof request.body !== 'string') return reply.code(400).send({ error: 'Envelope body is required' });
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const { events: parsed, sessions } = parseSentryEnvelope(request.body);
+    if (parsed.length > 100 || sessions.length > 100) return reply.code(400).send({ error: 'Envelope must contain at most 100 events and 100 sessions' });
+    // Transactions, attachments, client reports, and other item types are accepted and ignored.
+    if (sessions.length && sessionLimiter.allow(current.id, sessions.length)) {
+      try { await store.recordSessions(current.id, sessions); } catch (error) { return ingestUnavailable(error, request, reply); }
+    }
+    const results = await storeSentryEvents(current, parsed, request, reply);
+    if (!Array.isArray(results)) return results === undefined ? reply : reply.send(results);
+    return { id: results[0]?.eventId ?? envelopeEventId(request.body), accepted: results.length };
+  };
+  // Older Sentry SDKs post single JSON events here instead of envelopes.
+  app.options('/api/:projectId/store/', async (_request, reply) => reply.code(204).send());
+  app.post('/api/:projectId/store/', async (request, reply) => {
+    const current = await ingestProject(request, reply); if (!current) return;
+    if (!safeEqual(String(sentryKey(request) ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const body = jsonBody(request.body);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return reply.code(400).send({ error: 'Body must be a Sentry event' });
+    const results = await storeSentryEvents(current, [fromSentryEvent(body as Record<string, unknown>)], request, reply);
+    if (!Array.isArray(results)) return results === undefined ? reply : reply.send(results);
+    return { id: results[0]?.eventId ?? (body as { event_id?: string }).event_id ?? null };
+  });
   app.post('/api/v1/:projectId/envelope', sentryIngest);
   app.post('/api/:projectId/envelope/', sentryIngest);
 
@@ -342,7 +372,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (problem) return reply.code(400).send({ error: problem });
     const created = await store.createProject(body.name.trim().slice(0, 128), body.settings);
     await auth.audit(request, 'project.created', created.id, { name: created.name });
-    return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl) });
+    return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl), sentryDsn: sentryDsn(request, created, publicUrl) });
   });
   app.patch('/api/v1/projects/:projectId', { preHandler: auth.require('project:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
@@ -572,6 +602,22 @@ function publicProject(project: Project): Omit<Project, 'settings'> & { settings
 function dsn(request: FastifyRequest, project: Project, publicUrl?: string): string {
   const base = publicUrl ?? `${request.protocol}://${request.host}`;
   return `${base.replace('://', `://${project.public_key}@`)}/api/v1/${project.id}`;
+}
+
+/** The DSN for Sentry SDKs, which require a numeric project ID and post to `<base>/api/<id>/envelope/`. */
+function sentryDsn(request: FastifyRequest, project: Project, publicUrl?: string): string | undefined {
+  if (project.ingest_id === undefined) return undefined;
+  const base = (publicUrl ?? `${request.protocol}://${request.host}`).replace(/\/+$/, '');
+  return `${base.replace('://', `://${project.public_key}@`)}/${project.ingest_id}`;
+}
+
+/** Paths of the ingest endpoints, which browsers call cross-origin. */
+const INGEST_PATH = /^\/api\/(?:v1\/)?[^/?]+\/(?:events|sessions|envelope|store)\/?(?:\?|$)/;
+
+/** The event ID from an envelope header, which Sentry SDKs expect back even when the event was filtered. */
+function envelopeEventId(body: Buffer | string): string | null {
+  const text = typeof body === 'string' ? body : body.subarray(0, Math.min(body.length, 1024)).toString('utf8');
+  try { return String((JSON.parse(text.split('\n')[0]) as { event_id?: unknown }).event_id ?? '') || null; } catch { return null; }
 }
 
 const SPIKE_THRESHOLDS = [10, 50, 100, 500, 1000];

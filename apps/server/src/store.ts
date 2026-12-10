@@ -81,7 +81,17 @@ export class Store {
 
   async createProject(name: string, settings: Project['settings'] = {}): Promise<Project> {
     const project: Project = { id: uuidV7(), name, public_key: randomUUID().replaceAll('-', ''), created_at: new Date().toISOString(), settings };
-    await this.db.query('INSERT INTO projects (id,name,public_key,created_at,settings_json) VALUES (?,?,?,?,?)', [project.id, name, project.public_key, project.created_at, this.encodeSettings(settings)]);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // The numeric ID is the next free number. Two instances can pick the same one at once; the unique index makes one retry.
+        const rows = await this.db.query<{ ingest_id: number }>('INSERT INTO projects (id,name,public_key,created_at,settings_json,ingest_id) VALUES (?,?,?,?,?,(SELECT COALESCE(MAX(ingest_id),0)+1 FROM projects)) RETURNING ingest_id',
+          [project.id, name, project.public_key, project.created_at, this.encodeSettings(settings)]);
+        project.ingest_id = Number(rows[0].ingest_id);
+        break;
+      } catch (error) {
+        if (attempt >= 5 || !/unique|duplicate/i.test((error as Error).message)) throw error;
+      }
+    }
     this.projectCache.set(project.id, { value: project, expires: Date.now() + 5000 });
     return project;
   }
@@ -102,9 +112,27 @@ export class Store {
     if (cached && cached.expires > Date.now()) return cached.value;
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE id=?', [id]);
     const value = rows[0] ? this.projectFrom(rows[0]) : null;
-    this.projectCache.set(id, { value, expires: Date.now() + 5000 });
-    if (this.projectCache.size > 1000) this.projectCache.delete(this.projectCache.keys().next().value!);
+    this.cacheProject(id, value);
     return value;
+  }
+
+  /** Ingest endpoints accept the project ID or its numeric ID, which Sentry SDK DSNs use. */
+  async getProjectForIngest(id: string): Promise<Project | null> {
+    if (!/^\d{1,15}$/.test(id)) return this.getProject(id);
+    const key = `ingest:${id}`;
+    const cached = this.projectCache.get(key);
+    // The entry under the project ID holds the current settings, because updateProject refreshes it.
+    if (cached && cached.expires > Date.now()) return cached.value && this.getProject(cached.value.id);
+    const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM projects WHERE ingest_id=?', [Number(id)]);
+    const value = rows[0] ? this.projectFrom(rows[0]) : null;
+    this.cacheProject(key, value);
+    if (value) this.cacheProject(value.id, value);
+    return value;
+  }
+
+  private cacheProject(key: string, value: Project | null) {
+    this.projectCache.set(key, { value, expires: Date.now() + 5000 });
+    if (this.projectCache.size > 1000) this.projectCache.delete(this.projectCache.keys().next().value!);
   }
 
   async getProjectByKey(publicKey: string): Promise<Project | null> {
@@ -489,6 +517,20 @@ export class Store {
   async recordSession(projectId: string, input: { session_id: string; release: string; environment: string; started_at: string }): Promise<void> {
     await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES (?,?,?,?,?, 'ok') ON CONFLICT(project_id,session_id) DO NOTHING`, [projectId, input.session_id, input.release, input.environment, input.started_at]);
   }
+  /** Records Sentry SDK sessions. A crashed update marks the session crashed; later updates never undo that. */
+  async recordSessions(projectId: string, sessions: Array<{ session_id: string; release: string; environment: string; started_at: string; status: 'ok' | 'crashed' }>): Promise<void> {
+    const unique = new Map<string, (typeof sessions)[number]>();
+    for (const session of sessions) {
+      const seen = unique.get(session.session_id);
+      if (!seen || session.status === 'crashed') unique.set(session.session_id, seen ? { ...seen, status: 'crashed' } : session);
+    }
+    const rows = [...unique.values()].sort((a, b) => compare(a.session_id, b.session_id));
+    for (const chunk of chunks(rows, 300)) {
+      await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES ${rowMarks(chunk.length, 6)}
+        ON CONFLICT(project_id,session_id) DO UPDATE SET status=CASE WHEN excluded.status='crashed' THEN 'crashed' ELSE sessions.status END`,
+      chunk.flatMap((session) => [projectId, session.session_id, session.release, session.environment, session.started_at, session.status]));
+    }
+  }
 
   async stats(projectId: string): Promise<{ events: number; issues: number; unresolved: number; affectedUsers: number; crashFreeSessions: number | null; series: Array<{ bucket: string; count: number }> }> {
     const [totals, series, sessions] = await Promise.all([
@@ -759,7 +801,9 @@ const ISSUE_ORDER: Record<string, string> = {
 const TAG_ORDER = new Map(['browser', 'browser.name', 'os', 'os.name', 'device', 'url', 'transaction', 'release', 'environment', 'level', 'handled', 'mechanism', 'runtime', 'server_name'].map((key, index) => [key, index]));
 
 function projectFrom(row: Record<string, unknown>): Project {
-  return { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };
+  const project: Project = { id: text(row.id), name: text(row.name), public_key: text(row.public_key), created_at: text(row.created_at), settings: JSON.parse(text(row.settings_json)) };
+  if (row.ingest_id != null) project.ingest_id = Number(row.ingest_id);
+  return project;
 }
 function issueFrom(row: Record<string, unknown>): Issue {
   const issue: Issue = {

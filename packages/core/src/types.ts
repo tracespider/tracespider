@@ -82,6 +82,8 @@ export interface Project {
   id: string;
   name: string;
   public_key: string;
+  /** Numeric project ID. Ingest endpoints accept it in place of `id`, and Sentry SDK DSNs end with it. */
+  ingest_id?: number;
   created_at: string;
   settings: {
     allowedOrigins?: string[];

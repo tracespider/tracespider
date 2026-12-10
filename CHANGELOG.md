@@ -44,8 +44,11 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Alert rules: alert on new issues, regressions, spikes, or N events within M minutes, filtered by level and environment, and send to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email. Rules are managed on the Setup page or through `/api/v1/projects/:id/alert-rules`, can send a test alert, and store channel URLs and secrets encrypted.
 - The issue page shows the issue's events per hour, its most common tag values (click one to search for it), assignment and resolve options, and Newer/Older buttons to step through stored events. The issue list adds an Ignored filter and sorting.
 - `@tracespider/cli`: `tracespider-cli sourcemaps inject` adds debug IDs to built scripts and their source maps without changing any mapping, and `tracespider-cli sourcemaps upload` uploads the maps with retries. Plugins for Vite, Rollup, webpack 5, and esbuild do both during the build, with options to delete the maps after upload and to fail the build on upload errors.
+- Sentry SDKs can report to TraceSpider by changing only the DSN. Each project gets a numeric ID for the Sentry DSN, which the Setup page shows and project creation returns as `sentryDsn`. Sentry sessions count toward the crash-free session rate, older Sentry SDKs can post to `/api/:projectId/store/`, and rate-limited responses tell Sentry SDKs to pause.
 
 ### Changed
+
+- Cross-origin requests are allowed only on ingest endpoints. Before, any URL that contained `events`, `envelope`, or `sessions` allowed them.
 
 - Ingest writes each batch with a fixed number of multi-row statements, however many issues it touches, so batches with many different errors are stored several times faster on Postgres. With Postgres, each instance now writes up to `TRACESPIDER_INGEST_CONCURRENCY` (default 4) batches in parallel. The health endpoint's `ingestPending` now also counts events that are being written.
 - The dashboard, documentation, and all other user-facing text are now in English.
@@ -86,6 +89,8 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Removed the default admin token `tracespider-dev`. Without `TRACESPIDER_API_TOKEN`, there is no shared admin token.
 
 ### Fixed
+
+- Sentry SDKs rejected TraceSpider DSNs, because they require the project ID in a DSN to be a number. Use the new Sentry DSN from the Setup page.
 
 - A write batch that contained the same event ID twice (for example a beacon and its retry arriving together) failed as a whole and was retried indefinitely. The event is now stored once.
 - Fixed the project settings example in the README, which used the wrong API path.

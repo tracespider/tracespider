@@ -129,6 +129,17 @@ const migrations: Migration[] = [
       'CREATE INDEX IF NOT EXISTS issue_minute_stats_bucket ON issue_minute_stats(minute_bucket)',
     ],
   },
+  {
+    id: 9,
+    name: 'project_ingest_id',
+    // Sentry SDKs only accept DSNs that end in a number, so every project also gets a numeric ID, in creation order.
+    statements: [
+      'ALTER TABLE projects ADD COLUMN ingest_id INTEGER',
+      `UPDATE projects SET ingest_id=(SELECT COUNT(*) FROM projects other WHERE other.created_at<projects.created_at
+        OR (other.created_at=projects.created_at AND other.id<=projects.id))`,
+      'CREATE UNIQUE INDEX IF NOT EXISTS projects_ingest_id ON projects(ingest_id)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {
