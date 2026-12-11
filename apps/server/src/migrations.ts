@@ -173,6 +173,26 @@ const migrations: Migration[] = [
       'ALTER TABLE releases ADD COLUMN commit_sha TEXT',
     ],
   },
+  {
+    id: 12,
+    name: 'teams',
+    statements: [
+      'CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,name TEXT NOT NULL,created_at TEXT NOT NULL)',
+      `CREATE TABLE IF NOT EXISTS team_members (
+        team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,PRIMARY KEY(team_id,user_id)
+      )`,
+      'CREATE INDEX IF NOT EXISTS team_members_user ON team_members(user_id)',
+      // Teams grant their members access to these projects when project access is limited to teams.
+      `CREATE TABLE IF NOT EXISTS project_teams (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,PRIMARY KEY(project_id,team_id)
+      )`,
+      'CREATE INDEX IF NOT EXISTS project_teams_team ON project_teams(team_id)',
+      'ALTER TABLE issues ADD COLUMN assignee_team_id TEXT',
+      'ALTER TABLE invites ADD COLUMN team_ids TEXT',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

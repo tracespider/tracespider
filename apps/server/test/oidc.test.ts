@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import type { OidcConfig } from '../src/auth/oidc.js';
+import { oidcConfigFromEnv, type OidcConfig } from '../src/auth/oidc.js';
 import { Client, HOST, newApp, ORIGIN, setupOwner, type App } from './helpers.js';
 
 type Claims = Record<string, unknown>;
@@ -152,5 +152,47 @@ describe('OIDC without auto-create', () => {
 
   it('refuses to start without a public URL', async () => {
     await assert.rejects(newApp({ oidc: config(idp) }), /TRACESPIDER_PUBLIC_URL is required/);
+  });
+});
+
+describe('OIDC team sync', () => {
+  let idp: MockIdp; let app: App; let owner: Client;
+  const teams: Record<string, string> = {};
+  const memberships = async (email: string) => {
+    const list = (await owner.request('GET', '/api/v1/teams')).body.teams as Array<{ slug: string; members: Array<{ email: string }> }>;
+    return list.filter((team) => team.members.some((member) => member.email === email)).map((team) => team.slug).sort();
+  };
+  before(async () => {
+    idp = new MockIdp(); await idp.start();
+    app = await newApp({ publicUrl: ORIGIN, oidc: config(idp, { roleMap: new Map(), teamMap: new Map([['eng', ['checkout', 'web']], ['ops', ['oncall']]]) }) });
+    owner = await setupOwner(app);
+    for (const name of ['checkout', 'web', 'oncall', 'manual']) teams[name] = (await owner.request('POST', '/api/v1/teams', { name })).body.team.id;
+  });
+  after(async () => { await app.close(); idp.server.close(); });
+
+  it('follows the groups claim for mapped teams only', async () => {
+    const dana = { sub: 'dana', email: 'dana@acme.test', email_verified: true };
+    await ssoLogin(app, idp, { ...dana, groups: ['eng'] });
+    assert.deepEqual(await memberships('dana@acme.test'), ['checkout', 'web']);
+    const users = (await owner.request('GET', '/api/v1/users')).body.users as Array<{ id: string; email: string }>;
+    await owner.request('PUT', `/api/v1/teams/${teams.manual}/members/${users.find((user) => user.email === 'dana@acme.test')!.id}`);
+    await ssoLogin(app, idp, { ...dana, groups: ['ops', 'unrelated'] });
+    // Leaving a group removes the mapped teams; teams outside the map keep their members.
+    assert.deepEqual(await memberships('dana@acme.test'), ['manual', 'oncall']);
+    // A provider that doesn't send the claim leaves memberships alone.
+    await ssoLogin(app, idp, dana);
+    assert.deepEqual(await memberships('dana@acme.test'), ['manual', 'oncall']);
+    const audit = (await owner.request('GET', '/api/v1/audit-logs')).body.entries as Array<{ action: string; metadata: Record<string, unknown> }>;
+    assert.deepEqual(audit.filter((entry) => entry.action === 'team.synced').map((entry) => entry.metadata), [
+      { added: ['oncall'], removed: ['checkout', 'web'], via: 'oidc' },
+      { added: ['checkout', 'web'], removed: [], via: 'oidc' },
+    ]);
+  });
+
+  it('validates TRACESPIDER_OIDC_TEAM_MAP', () => {
+    const env = { TRACESPIDER_OIDC_ISSUER: 'https://idp.example', TRACESPIDER_OIDC_CLIENT_ID: 'ts' };
+    assert.deepEqual([...oidcConfigFromEnv({ ...env, TRACESPIDER_OIDC_ROLE_CLAIM: 'groups', TRACESPIDER_OIDC_TEAM_MAP: 'eng=Checkout,eng=web,ops=oncall' })!.teamMap!], [['eng', ['checkout', 'web']], ['ops', ['oncall']]]);
+    assert.throws(() => oidcConfigFromEnv({ ...env, TRACESPIDER_OIDC_TEAM_MAP: 'eng=checkout' }), /TRACESPIDER_OIDC_ROLE_CLAIM is required/);
+    assert.throws(() => oidcConfigFromEnv({ ...env, TRACESPIDER_OIDC_ROLE_CLAIM: 'groups', TRACESPIDER_OIDC_TEAM_MAP: 'eng=bad slug' }), /must look like group=team-slug/);
   });
 });

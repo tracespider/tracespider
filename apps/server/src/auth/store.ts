@@ -9,7 +9,8 @@ export interface UserRecord {
 }
 export type SessionMethod = 'password' | 'oidc' | 'passkey';
 export interface SessionRecord { id: string; user_id: string; mfa_pending: boolean; method: SessionMethod; created_at: string; last_seen_at: string; expires_at: string }
-export interface InviteRecord { id: string; email: string; role: Role; created_by: string | null; created_at: string; expires_at: string; accepted_at: string | null; revoked_at: string | null }
+export interface InviteRecord { id: string; email: string; role: Role; team_ids: string[]; created_by: string | null; created_at: string; expires_at: string; accepted_at: string | null; revoked_at: string | null }
+export interface TeamRecord { id: string; slug: string; name: string; created_at: string; member_ids: string[]; project_ids: string[] }
 export interface ApiTokenRecord {
   id: string; user_id: string; name: string; token_prefix: string; scopes: Permission[]; project_ids: string[] | null;
   created_at: string; expires_at: string | null; last_used_at: string | null; revoked_at: string | null;
@@ -148,10 +149,11 @@ export class AuthStore {
     return rows[0] ? String(rows[0].user_id) : null;
   }
 
-  async createInvite(input: { email: string; role: Role; tokenHash: string; createdBy: string | null; expiresAt: string }): Promise<InviteRecord> {
+  async createInvite(input: { email: string; role: Role; teamIds?: string[]; tokenHash: string; createdBy: string | null; expiresAt: string }): Promise<InviteRecord> {
     const id = uuidV7(); const now = new Date().toISOString();
-    await this.db.query('INSERT INTO invites (id,email,role,token_hash,created_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?)', [id, input.email, input.role, input.tokenHash, input.createdBy, now, input.expiresAt]);
-    return { id, email: input.email, role: input.role, created_by: input.createdBy, created_at: now, expires_at: input.expiresAt, accepted_at: null, revoked_at: null };
+    const teamIds = input.teamIds ?? [];
+    await this.db.query('INSERT INTO invites (id,email,role,team_ids,token_hash,created_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)', [id, input.email, input.role, teamIds.length ? JSON.stringify(teamIds) : null, input.tokenHash, input.createdBy, now, input.expiresAt]);
+    return { id, email: input.email, role: input.role, team_ids: teamIds, created_by: input.createdBy, created_at: now, expires_at: input.expiresAt, accepted_at: null, revoked_at: null };
   }
 
   async getInviteByHash(tokenHash: string): Promise<InviteRecord | null> {
@@ -172,14 +174,94 @@ export class AuthStore {
     return rows[0] ? inviteFrom(rows[0]) : null;
   }
 
-  /** Consumes the invite and creates its account atomically; returns null if the invite was already used. */
+  /** Consumes the invite and creates its account, in the invite's teams, atomically; returns null if the invite was already used. */
   async acceptInvite(invite: InviteRecord, input: { name: string; passwordHash: string | null }): Promise<UserRecord | null> {
     return this.db.transaction(async () => {
       if (await this.getUserByEmail(invite.email)) return null;
       const claimed = await this.db.query<{ id: string }>('UPDATE invites SET accepted_at=? WHERE id=? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at>? RETURNING id', [new Date().toISOString(), invite.id, new Date().toISOString()]);
       if (!claimed.length) return null;
-      return this.insertUser({ email: invite.email, name: input.name, passwordHash: input.passwordHash, role: invite.role });
+      const user = await this.insertUser({ email: invite.email, name: input.name, passwordHash: input.passwordHash, role: invite.role });
+      // Teams deleted since the invite was sent are skipped.
+      for (const teamId of invite.team_ids) {
+        await this.db.query('INSERT INTO team_members (team_id,user_id,created_at) SELECT id,?,? FROM teams WHERE id=? ON CONFLICT(team_id,user_id) DO NOTHING', [user.id, new Date().toISOString(), teamId]);
+      }
+      return user;
     });
+  }
+
+  async listTeams(): Promise<TeamRecord[]> {
+    const [teams, members, projects] = await Promise.all([
+      this.db.query<Row>('SELECT * FROM teams ORDER BY name,slug'),
+      this.db.query<{ team_id: string; user_id: string }>('SELECT team_id,user_id FROM team_members ORDER BY created_at'),
+      this.db.query<{ team_id: string; project_id: string }>('SELECT team_id,project_id FROM project_teams ORDER BY created_at'),
+    ]);
+    return teams.map((row) => ({
+      id: String(row.id), slug: String(row.slug), name: String(row.name), created_at: String(row.created_at),
+      member_ids: members.filter((item) => String(item.team_id) === String(row.id)).map((item) => String(item.user_id)),
+      project_ids: projects.filter((item) => String(item.team_id) === String(row.id)).map((item) => String(item.project_id)),
+    }));
+  }
+
+  async getTeam(id: string): Promise<TeamRecord | null> {
+    return (await this.listTeams()).find((team) => team.id === id) ?? null;
+  }
+
+  /** Creates a team; returns null when the slug is taken. */
+  async createTeam(input: { slug: string; name: string }): Promise<TeamRecord | null> {
+    const id = uuidV7(); const now = new Date().toISOString();
+    const rows = await this.db.query<{ id: string }>('INSERT INTO teams (id,slug,name,created_at) VALUES (?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING id', [id, input.slug, input.name, now]);
+    return rows.length ? { id, slug: input.slug, name: input.name, created_at: now, member_ids: [], project_ids: [] } : null;
+  }
+
+  /** Renames a team; returns false when the new slug is taken. */
+  async updateTeam(id: string, input: { slug: string; name: string }): Promise<boolean> {
+    const taken = await this.db.query<{ id: string }>('SELECT id FROM teams WHERE slug=? AND id!=?', [input.slug, id]);
+    if (taken.length) return false;
+    await this.db.query('UPDATE teams SET slug=?,name=? WHERE id=?', [input.slug, input.name, id]);
+    return true;
+  }
+
+  /** Deletes a team, its memberships and project access, and unassigns its issues. */
+  async deleteTeam(id: string): Promise<boolean> {
+    return this.db.transaction(async () => {
+      await this.db.query('UPDATE issues SET assignee_team_id=NULL WHERE assignee_team_id=?', [id]);
+      await this.db.query('DELETE FROM team_members WHERE team_id=?', [id]);
+      await this.db.query('DELETE FROM project_teams WHERE team_id=?', [id]);
+      return (await this.db.query<{ id: string }>('DELETE FROM teams WHERE id=? RETURNING id', [id])).length > 0;
+    });
+  }
+
+  async addTeamMember(teamId: string, userId: string): Promise<boolean> {
+    return (await this.db.query<{ team_id: string }>('INSERT INTO team_members (team_id,user_id,created_at) VALUES (?,?,?) ON CONFLICT(team_id,user_id) DO NOTHING RETURNING team_id', [teamId, userId, new Date().toISOString()])).length > 0;
+  }
+
+  async removeTeamMember(teamId: string, userId: string): Promise<boolean> {
+    return (await this.db.query<{ team_id: string }>('DELETE FROM team_members WHERE team_id=? AND user_id=? RETURNING team_id', [teamId, userId])).length > 0;
+  }
+
+  async addTeamProject(teamId: string, projectId: string): Promise<boolean> {
+    return (await this.db.query<{ team_id: string }>('INSERT INTO project_teams (project_id,team_id,created_at) VALUES (?,?,?) ON CONFLICT(project_id,team_id) DO NOTHING RETURNING team_id', [projectId, teamId, new Date().toISOString()])).length > 0;
+  }
+
+  async removeTeamProject(teamId: string, projectId: string): Promise<boolean> {
+    return (await this.db.query<{ team_id: string }>('DELETE FROM project_teams WHERE team_id=? AND project_id=? RETURNING team_id', [teamId, projectId])).length > 0;
+  }
+
+  /** Projects that the user's teams can access. */
+  async teamProjectIds(userId: string): Promise<string[]> {
+    const rows = await this.db.query<{ project_id: string }>('SELECT DISTINCT p.project_id FROM project_teams p JOIN team_members m ON m.team_id=p.team_id WHERE m.user_id=?', [userId]);
+    return rows.map((row) => String(row.project_id));
+  }
+
+  async userTeamIds(userId: string): Promise<string[]> {
+    return (await this.db.query<{ team_id: string }>('SELECT team_id FROM team_members WHERE user_id=?', [userId])).map((row) => String(row.team_id));
+  }
+
+  /** Email addresses of the active members of these teams. */
+  async teamMemberEmails(teamIds: string[]): Promise<string[]> {
+    if (!teamIds.length) return [];
+    const rows = await this.db.query<{ email: string }>(`SELECT DISTINCT u.email FROM team_members m JOIN users u ON u.id=m.user_id WHERE m.team_id IN (${teamIds.map(() => '?').join(',')}) AND u.disabled_at IS NULL ORDER BY u.email`, teamIds);
+    return rows.map((row) => String(row.email));
   }
 
   async getUserByIdentity(issuer: string, subject: string): Promise<UserRecord | null> {
@@ -308,7 +390,7 @@ function userFrom(row: Row): UserRecord {
 
 function inviteFrom(row: Row): InviteRecord {
   return {
-    id: String(row.id), email: String(row.email), role: isRole(row.role) ? row.role : 'viewer', created_by: optional(row.created_by), created_at: String(row.created_at),
+    id: String(row.id), email: String(row.email), role: isRole(row.role) ? row.role : 'viewer', team_ids: row.team_ids ? JSON.parse(String(row.team_ids)) : [], created_by: optional(row.created_by), created_at: String(row.created_at),
     expires_at: String(row.expires_at), accepted_at: optional(row.accepted_at), revoked_at: optional(row.revoked_at),
   };
 }

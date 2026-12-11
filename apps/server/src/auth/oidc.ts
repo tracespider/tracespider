@@ -18,6 +18,8 @@ export interface OidcConfig {
   allowUnverifiedEmail: boolean;
   roleClaim?: string;
   roleMap: Map<string, Exclude<Role, 'owner'>>;
+  /** Group → team slugs. Memberships of these teams follow the groups claim on every sign-in. */
+  teamMap?: Map<string, string[]>;
 }
 
 const ROLE_RANK: Record<Role, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };
@@ -40,6 +42,14 @@ export function oidcConfigFromEnv(env: NodeJS.ProcessEnv = process.env): OidcCon
     roleMap.set(group, role);
   }
   if (roleMap.size && !env.TRACESPIDER_OIDC_ROLE_CLAIM) throw new Error('TRACESPIDER_OIDC_ROLE_CLAIM is required with TRACESPIDER_OIDC_ROLE_MAP, e.g. "groups"');
+  const teamMap = new Map<string, string[]>();
+  for (const pair of list(env.TRACESPIDER_OIDC_TEAM_MAP)) {
+    const index = pair.lastIndexOf('=');
+    const group = pair.slice(0, index).trim(); const slug = pair.slice(index + 1).trim().toLowerCase();
+    if (index < 1 || !/^[a-z\d][a-z\d-]{0,49}$/.test(slug)) throw new Error(`TRACESPIDER_OIDC_TEAM_MAP entry "${pair}" must look like group=team-slug`);
+    teamMap.set(group, [...new Set([...teamMap.get(group) ?? [], slug])]);
+  }
+  if (teamMap.size && !env.TRACESPIDER_OIDC_ROLE_CLAIM) throw new Error('TRACESPIDER_OIDC_ROLE_CLAIM is required with TRACESPIDER_OIDC_TEAM_MAP, e.g. "groups"');
   return {
     issuer, clientId, clientSecret: env.TRACESPIDER_OIDC_CLIENT_SECRET || undefined,
     displayName: env.TRACESPIDER_OIDC_DISPLAY_NAME || 'SSO',
@@ -50,6 +60,7 @@ export function oidcConfigFromEnv(env: NodeJS.ProcessEnv = process.env): OidcCon
     allowUnverifiedEmail: env.TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL === 'true',
     roleClaim: env.TRACESPIDER_OIDC_ROLE_CLAIM || undefined,
     roleMap,
+    teamMap,
   };
 }
 
@@ -131,8 +142,10 @@ export function registerOidc(app: FastifyInstance, input: { config: OidcConfig; 
       return fail(reply, result.error);
     }
     const { user, created } = result;
+    const teams = await syncTeams(user, claims);
     await internals.startSession(request, reply, user, { method: 'oidc' });
     if (created) await internals.auditAs(request, user, 'user.joined', user.email, { role: user.role, via: 'oidc' });
+    if (teams) await internals.auditAs(request, user, 'team.synced', user.email, { ...teams, via: 'oidc' });
     await internals.auditAs(request, user, 'auth.login', user.email, { method: 'oidc' });
     return reply.redirect('/', 302);
   });
@@ -175,12 +188,39 @@ export function registerOidc(app: FastifyInstance, input: { config: OidcConfig; 
     return { user, created };
   }
 
-  function roleFromClaims(claims: client.IDToken): Exclude<Role, 'owner'> | undefined {
-    if (!config.roleClaim || !config.roleMap.size) return undefined;
+  /** The groups claim, or undefined when the provider didn't send it. */
+  function groupsFromClaims(claims: client.IDToken): string[] | undefined {
+    if (!config.roleClaim) return undefined;
     const raw = claims[config.roleClaim];
-    // A provider that does not send the claim at all leaves roles unchanged instead of demoting everyone.
     if (raw === undefined || raw === null) return undefined;
-    const values = Array.isArray(raw) ? raw.map(String) : typeof raw === 'string' ? raw.split(/[\s,]+/) : [];
+    return Array.isArray(raw) ? raw.map(String) : typeof raw === 'string' ? raw.split(/[\s,]+/) : [];
+  }
+
+  /**
+   * Adds the user to the mapped teams of their groups and removes them from mapped teams of groups they left. Teams
+   * that aren't in TRACESPIDER_OIDC_TEAM_MAP keep their members. Returns the changed team slugs, if any.
+   */
+  async function syncTeams(user: UserRecord, claims: client.IDToken): Promise<{ added: string[]; removed: string[] } | undefined> {
+    const groups = groupsFromClaims(claims);
+    // As with roles, a missing claim leaves memberships unchanged.
+    const teamMap = config.teamMap;
+    if (!teamMap?.size || !groups) return undefined;
+    const wanted = new Set(groups.flatMap((group) => teamMap.get(group) ?? []));
+    const mapped = new Set([...teamMap.values()].flat());
+    const added: string[] = []; const removed: string[] = [];
+    for (const team of await authStore.listTeams()) {
+      if (!mapped.has(team.slug)) continue;
+      if (wanted.has(team.slug)) { if (await authStore.addTeamMember(team.id, user.id)) added.push(team.slug); }
+      else if (await authStore.removeTeamMember(team.id, user.id)) removed.push(team.slug);
+    }
+    return added.length || removed.length ? { added, removed } : undefined;
+  }
+
+  function roleFromClaims(claims: client.IDToken): Exclude<Role, 'owner'> | undefined {
+    if (!config.roleMap.size) return undefined;
+    // A provider that does not send the claim at all leaves roles unchanged instead of demoting everyone.
+    const values = groupsFromClaims(claims);
+    if (!values) return undefined;
     let best: Exclude<Role, 'owner'> | undefined;
     for (const value of values) {
       const role = config.roleMap.get(value);

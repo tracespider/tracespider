@@ -14,7 +14,7 @@ export interface Principal {
   kind: 'session' | 'token' | 'legacy';
   user?: UserRecord;
   permissions: Set<Permission>;
-  /** undefined means every project. */
+  /** Projects the token is restricted to and, when access is limited to teams, that the user's teams can see. undefined means every project. */
   projectIds?: string[];
   sessionId?: string;
   tokenId?: string;
@@ -55,9 +55,14 @@ export interface AuthInternals {
 }
 
 export type Guard = (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
+/** `open`: everyone sees every project. `teams`: members and viewers see only the projects of their teams. */
+export type ProjectAccess = 'open' | 'teams';
 export interface Auth {
   require(permission?: Permission, options?: { allowIncompleteMfa?: boolean; sessionOnly?: boolean }): Guard;
   canAccessProject(principal: Principal, projectId: string): boolean;
+  /** Whether an account could open the project, regardless of how it signs in. */
+  userCanAccessProject(user: UserRecord, projectId: string): Promise<boolean>;
+  projectAccess(): Promise<ProjectAccess>;
   audit(request: FastifyRequest, action: string, target?: string | null, metadata?: Record<string, unknown>): Promise<void>;
 }
 
@@ -68,6 +73,7 @@ const INVITE_MS = 7 * 86400_000;
 const PASSWORD_RESET_MS = 60 * 60_000;
 const TOUCH_INTERVAL_MS = 60_000;
 const REQUIRE_2FA = 'require_2fa';
+const PROJECT_ACCESS = 'project_access';
 const CSRF_ERROR = 'Cross-site request blocked. Behind a reverse proxy, set TRACESPIDER_PUBLIC_URL to the public address.';
 
 export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth & { internals: AuthInternals } {
@@ -90,6 +96,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
   const bearerByIp = new FailureLimiter(30, 15 * 60_000);
   let hasUsers = false;
   let require2faCache: { value: boolean; expires: number } | undefined;
+  let projectAccessCache: { value: ProjectAccess; expires: number } | undefined;
   let lastLegacyWarning = 0;
   // Verifying against a real hash when the account does not exist keeps response times uniform.
   const dummyHash = hashPassword(randomToken());
@@ -106,6 +113,15 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
     require2faCache = { value, expires: Date.now() + 5000 };
     return value;
   };
+  const projectAccess = async (): Promise<ProjectAccess> => {
+    if (projectAccessCache && projectAccessCache.expires > Date.now()) return projectAccessCache.value;
+    const value: ProjectAccess = (await authStore.getSetting(PROJECT_ACCESS)) === 'teams' ? 'teams' : 'open';
+    projectAccessCache = { value, expires: Date.now() + 5000 };
+    return value;
+  };
+  /** Owners and admins manage teams, so they always see every project. Team membership changes apply on the next request. */
+  const teamScope = async (user: UserRecord): Promise<string[] | undefined> =>
+    (user.role === 'member' || user.role === 'viewer') && await projectAccess() === 'teams' ? authStore.teamProjectIds(user.id) : undefined;
 
   const secureRequest = (request: FastifyRequest) => publicOrigin ? publicOrigin.startsWith('https://') : request.protocol === 'https';
   const cookieName = (request: FastifyRequest) => secureRequest(request) ? '__Host-tracespider_session' : 'tracespider_session';
@@ -158,7 +174,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
     if (now - Date.parse(session.last_seen_at) > TOUCH_INTERVAL_MS) await authStore.touchSession(session.id);
     // Local 2FA protects password sign-ins. SSO relies on the identity provider's MFA, and a passkey already is a second factor.
     const mfaSetupRequired = session.method === 'password' && !user.totp_enabled_at && await require2fa();
-    return { kind: 'session', user, permissions: rolePermissions(user.role), sessionId: session.id, mfaSetupRequired, sessionMethod: session.method, sessionCreatedAt: session.created_at, label: user.email };
+    return { kind: 'session', user, permissions: rolePermissions(user.role), projectIds: await teamScope(user), sessionId: session.id, mfaSetupRequired, sessionMethod: session.method, sessionCreatedAt: session.created_at, label: user.email };
   };
 
   const bearerPrincipal = async (token: string): Promise<Principal | null> => {
@@ -170,7 +186,10 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
       if (!record.last_used_at || Date.now() - Date.parse(record.last_used_at) > TOUCH_INTERVAL_MS) await authStore.touchApiToken(record.id);
       // Effective scopes shrink automatically if the owner's role is later downgraded.
       const allowed = rolePermissions(user.role);
-      return { kind: 'token', user, permissions: new Set(record.scopes.filter((scope) => allowed.has(scope))), projectIds: record.project_ids ?? undefined, tokenId: record.id, label: `${user.email} (${record.token_prefix}…)` };
+      // Like scopes, a token's projects shrink to what its owner can currently see.
+      const teamProjects = await teamScope(user);
+      const projectIds = record.project_ids && teamProjects ? record.project_ids.filter((id) => teamProjects.includes(id)) : record.project_ids ?? teamProjects;
+      return { kind: 'token', user, permissions: new Set(record.scopes.filter((scope) => allowed.has(scope))), projectIds, tokenId: record.id, label: `${user.email} (${record.token_prefix}…)` };
     }
     if (legacyToken && safeEqual(token, legacyToken)) {
       if (Date.now() - lastLegacyWarning > 10 * 60_000) {
@@ -202,11 +221,17 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
         if (principal.mfaSetupRequired && !guardOptions.allowIncompleteMfa) return reply.code(403).send({ error: 'Two-factor authentication must be enabled first', code: 'mfa_setup_required' });
         if (permission && !principal.permissions.has(permission)) return reply.code(403).send({ error: `Missing permission: ${permission}`, code: 'forbidden' });
         const projectId = (request.params as { projectId?: string } | undefined)?.projectId;
-        if (projectId && !auth.canAccessProject(principal, projectId)) return reply.code(403).send({ error: 'This token cannot access the project', code: 'forbidden' });
+        if (projectId && !auth.canAccessProject(principal, projectId)) return reply.code(403).send({ error: principal.kind === 'token' ? 'This token cannot access the project' : 'You cannot access this project. Ask an admin to add you to one of its teams.', code: 'forbidden' });
         request.principal = principal;
       };
     },
     canAccessProject(principal, projectId) { return !principal.projectIds || principal.projectIds.includes(projectId); },
+    async userCanAccessProject(user, projectId) {
+      if (user.disabled_at) return false;
+      const scope = await teamScope(user);
+      return !scope || scope.includes(projectId);
+    },
+    projectAccess,
     async audit(request, action, target, metadata) {
       const principal = request.principal;
       await authStore.audit({ actorUserId: principal?.user?.id ?? null, actor: principal?.label ?? 'anonymous', action, target, ip: request.ip, metadata });
@@ -336,7 +361,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
     const user = await authStore.acceptInvite(invite, { name: input.name, passwordHash: await hashPassword(input.password) });
     if (!user) return reply.code(409).send({ error: 'This invite has already been used or the account already exists' });
     await startSession(request, reply, user, { method: 'password' });
-    await auditAs(request, user, 'user.joined', user.email, { role: user.role, inviteId: invite.id });
+    await auditAs(request, user, 'user.joined', user.email, { role: user.role, teamIds: invite.team_ids.length ? invite.team_ids : undefined, inviteId: invite.id });
     return reply.code(201).send(await sessionPayload({ kind: 'session', user, permissions: rolePermissions(user.role), sessionMethod: 'password', label: user.email, mfaSetupRequired: await require2fa() }));
   });
 
@@ -485,7 +510,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
     let projectIds: string[] | null = null;
     if (Array.isArray(body.projectIds) && body.projectIds.length) {
       projectIds = [...new Set(body.projectIds.map(String))];
-      for (const id of projectIds) if (!await store.getProject(id)) return reply.code(400).send({ error: `Unknown project: ${id}` });
+      for (const id of projectIds) if (!auth.canAccessProject(principal, id) || !await store.getProject(id)) return reply.code(400).send({ error: `Unknown project: ${id}` });
     }
     let expiresAt: string | null = null;
     if (body.expiresInDays != null) {
@@ -536,16 +561,21 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
   app.get('/api/v1/invites', { preHandler: manageMembers }, async () => ({ invites: (await authStore.listPendingInvites()).map(publicInvite) }));
 
   app.post('/api/v1/invites', { preHandler: manageMembers }, async (request, reply) => {
-    const body = (request.body ?? {}) as { email?: string; role?: unknown; sendEmail?: unknown };
+    const body = (request.body ?? {}) as { email?: string; role?: unknown; teamIds?: unknown; sendEmail?: unknown };
     const email = normalizeEmail(body.email);
     if (!validEmail(email)) return reply.code(400).send({ error: 'A valid email is required' });
     const role = body.role ?? 'member';
     if (!isRole(role)) return reply.code(400).send({ error: 'Invalid role' });
+    if (body.teamIds !== undefined && (!Array.isArray(body.teamIds) || body.teamIds.length > 50)) return reply.code(400).send({ error: 'teamIds must be a list of team IDs' });
+    const teamIds = [...new Set((body.teamIds as unknown[] | undefined ?? []).map(String))];
+    const teams = teamIds.length ? await authStore.listTeams() : [];
+    const unknownTeam = teamIds.find((id) => !teams.some((team) => team.id === id));
+    if (unknownTeam) return reply.code(400).send({ error: `Unknown team: ${unknownTeam}` });
     if (role === 'owner' && !actorIsOwner(request)) return reply.code(403).send({ error: 'Only owners can invite owners' });
     if (await authStore.getUserByEmail(email)) return reply.code(409).send({ error: 'An account with this email already exists' });
     const token = randomToken();
-    const invite = await authStore.createInvite({ email, role, tokenHash: sha256(token), createdBy: request.principal!.user!.id, expiresAt: new Date(Date.now() + INVITE_MS).toISOString() });
-    await auth.audit(request, 'user.invited', email, { role, inviteId: invite.id });
+    const invite = await authStore.createInvite({ email, role, teamIds, tokenHash: sha256(token), createdBy: request.principal!.user!.id, expiresAt: new Date(Date.now() + INVITE_MS).toISOString() });
+    await auth.audit(request, 'user.invited', email, { role, teamIds: teamIds.length ? teamIds : undefined, inviteId: invite.id });
     // The token lives in the URL fragment so it never reaches server logs or Referer headers.
     const base = publicBase ?? `${request.protocol}://${request.host}`;
     const url = `${base}/invite#token=${token}`;
@@ -584,7 +614,7 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
   });
 
   const manageInstance = auth.require('instance:manage', { sessionOnly: true });
-  app.get('/api/v1/instance/settings', { preHandler: manageInstance }, async () => ({ require2fa: await require2fa(), email: { configured: Boolean(mailer), links: emailLinks } }));
+  app.get('/api/v1/instance/settings', { preHandler: manageInstance }, async () => ({ require2fa: await require2fa(), projectAccess: await projectAccess(), email: { configured: Boolean(mailer), links: emailLinks } }));
   app.post('/api/v1/instance/email/test', { preHandler: manageInstance }, async (request, reply) => {
     if (!mailer) return reply.code(404).send({ error: 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM.' });
     const user = request.principal!.user!;
@@ -597,13 +627,15 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): Auth &
     return { ok: true, to: user.email };
   });
   app.patch('/api/v1/instance/settings', { preHandler: manageInstance }, async (request, reply) => {
-    const body = (request.body ?? {}) as { require2fa?: unknown };
-    if (typeof body.require2fa !== 'boolean') return reply.code(400).send({ error: 'require2fa must be a boolean' });
+    const body = (request.body ?? {}) as { require2fa?: unknown; projectAccess?: unknown };
+    if (body.require2fa === undefined && body.projectAccess === undefined) return reply.code(400).send({ error: 'Provide require2fa, projectAccess, or both' });
+    if (body.require2fa !== undefined && typeof body.require2fa !== 'boolean') return reply.code(400).send({ error: 'require2fa must be a boolean' });
+    if (body.projectAccess !== undefined && body.projectAccess !== 'open' && body.projectAccess !== 'teams') return reply.code(400).send({ error: 'projectAccess must be open or teams' });
     if (body.require2fa && !request.principal!.user!.totp_enabled_at) return reply.code(400).send({ error: 'Enable two-factor authentication on your own account first' });
-    await authStore.setSetting(REQUIRE_2FA, String(body.require2fa));
-    require2faCache = undefined;
-    await auth.audit(request, 'instance.settings_updated', null, { require2fa: body.require2fa });
-    return { require2fa: body.require2fa };
+    if (body.require2fa !== undefined) { await authStore.setSetting(REQUIRE_2FA, String(body.require2fa)); require2faCache = undefined; }
+    if (body.projectAccess !== undefined) { await authStore.setSetting(PROJECT_ACCESS, body.projectAccess as ProjectAccess); projectAccessCache = undefined; }
+    await auth.audit(request, 'instance.settings_updated', null, { require2fa: body.require2fa, projectAccess: body.projectAccess });
+    return { require2fa: await require2fa(), projectAccess: await projectAccess() };
   });
 
   async function verifySecondFactor(user: UserRecord, code: string): Promise<'totp' | 'recovery_code' | null> {
@@ -680,7 +712,7 @@ function publicUser(user: UserRecord) {
   return { id: user.id, email: user.email, name: user.name, role: user.role, twoFactorEnabled: Boolean(user.totp_enabled_at), hasPassword: Boolean(user.password_hash), disabled: Boolean(user.disabled_at), createdAt: user.created_at };
 }
 function publicInvite(invite: InviteRecord) {
-  return { id: invite.id, email: invite.email, role: invite.role, createdAt: invite.created_at, expiresAt: invite.expires_at };
+  return { id: invite.id, email: invite.email, role: invite.role, teamIds: invite.team_ids, createdAt: invite.created_at, expiresAt: invite.expires_at };
 }
 function publicToken(token: ApiTokenRecord) {
   return { id: token.id, name: token.name, prefix: token.token_prefix, scopes: token.scopes, projectIds: token.project_ids, createdAt: token.created_at, expiresAt: token.expires_at, lastUsedAt: token.last_used_at };

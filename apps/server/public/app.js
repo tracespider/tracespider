@@ -18,7 +18,7 @@ const SSO_ERRORS = {
 };
 const VIEWS = ['issues', 'detail', 'setup', 'account', 'tokens', 'members', 'audit'];
 const METHOD_LABELS = { password: 'Email and password', oidc: 'Single sign-on (SSO)', passkey: 'Passkey' };
-const TITLES = { issues: 'Issues', detail: 'Issue details', setup: 'Setup', account: 'Account security', tokens: 'API Token', members: 'Members', audit: 'Audit log' };
+const TITLES = { issues: 'Issues', detail: 'Issue details', setup: 'Setup', account: 'Account security', tokens: 'API Token', members: 'Members and teams', audit: 'Audit log' };
 
 async function api(path, options = {}) {
   const headers = { ...(options.body ? { 'content-type': 'application/json' } : {}), ...options.headers };
@@ -188,12 +188,20 @@ async function refresh() {
   renderIssues(data.issues, data.searchError);
 }
 
-/** Accounts issues can be assigned to; loaded once per sign-in. */
+/** Accounts and teams that can be assigned issues of the current project; loaded once per project and sign-in. */
 async function loadAssignees() {
-  if (!state.assignees) state.assignees = (await json('/assignees').catch(() => ({ assignees: [] }))).assignees;
+  const projectId = state.project?.id;
+  if (state.assignees?.projectId !== projectId) {
+    const data = await json(`/assignees?projectId=${encodeURIComponent(projectId)}`).catch(() => ({ assignees: [], teams: [] }));
+    state.assignees = { projectId, users: data.assignees, teams: data.teams || [] };
+  }
   return state.assignees;
 }
-const assigneeName = (id) => state.assignees?.find((user) => user.id === id)?.name || 'an inactive account';
+function assigneeLabel(issue) {
+  if (issue.assignee_team_id) { const team = state.assignees?.teams.find((item) => item.id === issue.assignee_team_id); return team ? `#${team.slug}` : 'a team without access'; }
+  if (issue.assignee_id) return state.assignees?.users.find((user) => user.id === issue.assignee_id)?.name || 'an inactive account';
+  return '';
+}
 
 /** Events per hour for the last 7 days, from the hourly buckets the server keeps after raw events expire. */
 function renderTrend(series, card, title) {
@@ -283,7 +291,7 @@ function renderTrend(series, card, title) {
 
 function renderIssues(issues, searchError) {
   if (searchError) { $('#issue-list').innerHTML = `<div class="empty"><span class="error-text">${esc(searchError)}</span></div>`; return; }
-  $('#issue-list').innerHTML = issues.length ? issues.map((issue) => `<button class="issue-row" data-issue="${esc(issue.id)}"><span><span class="issue-title"><i class="level"></i>${esc(issue.title)}</span><span class="issue-meta">${esc(issue.culprit)} · ${esc(issue.last_release || 'No release')} · ${esc(issue.environment)}${issue.status !== 'unresolved' && state.status === 'all' ? ` · ${esc(statusText(issue))}` : ''}${issue.assignee_id ? ` · Assigned to ${esc(assigneeName(issue.assignee_id))}` : ''}</span></span><span class="number">${issue.event_count.toLocaleString()}</span><span class="number users">${issue.affected_users.toLocaleString()}</span><span class="number last-seen">${time(issue.last_seen)}</span></button>`).join('') : '<div class="empty">All quiet. No matching errors.</div>';
+  $('#issue-list').innerHTML = issues.length ? issues.map((issue) => `<button class="issue-row" data-issue="${esc(issue.id)}"><span><span class="issue-title"><i class="level"></i>${esc(issue.title)}</span><span class="issue-meta">${esc(issue.culprit)} · ${esc(issue.last_release || 'No release')} · ${esc(issue.environment)}${issue.status !== 'unresolved' && state.status === 'all' ? ` · ${esc(statusText(issue))}` : ''}${assigneeLabel(issue) ? ` · Assigned to ${esc(assigneeLabel(issue))}` : ''}</span></span><span class="number">${issue.event_count.toLocaleString()}</span><span class="number users">${issue.affected_users.toLocaleString()}</span><span class="number last-seen">${time(issue.last_seen)}</span></button>`).join('') : '<div class="empty">All quiet. No matching errors.</div>';
 }
 
 function statusText(issue) {
@@ -317,9 +325,13 @@ function statusControls(issue) {
 }
 
 function assigneeControl(issue) {
-  if (!can('issue:write')) return issue.assignee_id ? `<span class="tag">Assigned to ${esc(assigneeName(issue.assignee_id))}</span>` : '';
-  const known = state.assignees.some((user) => user.id === issue.assignee_id);
-  return `<select id="assignee" aria-label="Assignee"><option value="">Unassigned</option>${issue.assignee_id && !known ? `<option value="${esc(issue.assignee_id)}" selected>Inactive account</option>` : ''}${state.assignees.map((user) => `<option value="${esc(user.id)}" ${user.id === issue.assignee_id ? 'selected' : ''}>${esc(user.name)}</option>`).join('')}</select>`;
+  const label = assigneeLabel(issue);
+  if (!can('issue:write')) return label ? `<span class="tag">Assigned to ${esc(label)}</span>` : '';
+  const { users, teams } = state.assignees;
+  const current = issue.assignee_team_id ? `team:${issue.assignee_team_id}` : issue.assignee_id || '';
+  const known = !current || users.some((user) => user.id === current) || teams.some((team) => `team:${team.id}` === current);
+  const option = (value, text) => `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(text)}</option>`;
+  return `<select id="assignee" aria-label="Assignee"><option value="">Unassigned</option>${known ? '' : option(current, label)}${teams.length ? `<optgroup label="Teams">${teams.map((team) => option(`team:${team.id}`, `#${team.slug}`)).join('')}</optgroup>` : ''}<optgroup label="People">${users.map((user) => option(user.id, user.name)).join('')}</optgroup></select>`;
 }
 
 function tagsCard() {
@@ -370,7 +382,7 @@ function renderDetail() {
   if ($('#agent-run')) $('#agent-run').onclick = startAgent;
   if ($('#status-action')) $('#status-action').onchange = (change) => chooseStatus(change.target.value);
   if ($('#reopen')) $('#reopen').onclick = () => updateIssue({ status: 'unresolved' }, 'Reopened');
-  if ($('#assignee')) $('#assignee').onchange = (change) => updateIssue({ assignee: change.target.value || null }, change.target.value ? `Assigned to ${assigneeName(change.target.value)}` : 'Unassigned');
+  if ($('#assignee')) $('#assignee').onchange = (change) => updateIssue({ assignee: change.target.value || null }, change.target.value ? `Assigned to ${change.target.selectedOptions[0].textContent}` : 'Unassigned');
   $('#newer-event').onclick = () => { state.eventIndex--; renderDetail(); };
   $('#older-event').onclick = olderEvent;
   if ($('#replay-load')) $('#replay-load').onclick = () => loadReplay(event).catch((error) => toast(error.message));
@@ -458,20 +470,24 @@ const URL_EXAMPLES = {
 };
 const RULE_TRIGGERS = { new: 'New issue', regression: 'Regression or reopened', spike: 'Sudden spike' };
 
-function ruleSummary(rule) {
+function emailTargets(channel, teams) {
+  const addresses = channel.recipients?.length ? [`${channel.recipients.length} address${channel.recipients.length === 1 ? '' : 'es'}`] : [];
+  return [...addresses, ...(channel.teams || []).map((id) => `#${teams.find((team) => team.id === id)?.slug || 'deleted team'}`)].join(', ');
+}
+function ruleSummary(rule, teams) {
   const when = [...rule.triggers.map((trigger) => RULE_TRIGGERS[trigger]), rule.frequency && `${rule.frequency.events.toLocaleString()} events in ${rule.frequency.minutes} min`].filter(Boolean).join(' or ');
   const scope = [rule.levels?.length && rule.levels.join('/'), rule.environments?.length && rule.environments.join(', ')].filter(Boolean).join(' · ');
-  const to = rule.channels.map((channel) => channel.type === 'email' ? `Email (${channel.recipients.length})` : `${CHANNEL_LABELS[channel.type]} ${channel.target || ''}`).join(', ');
+  const to = rule.channels.map((channel) => channel.type === 'email' ? `Email to ${emailTargets(channel, teams)}` : `${CHANNEL_LABELS[channel.type]} ${channel.target || ''}`).join(', ');
   return `${when}${scope ? ` · ${scope}` : ''} → ${to} · at most once per ${rule.cooldownMinutes} min per issue`;
 }
 
 async function renderAlertRules() {
   const card = $('#alert-rules');
   if (!card || !state.project) return;
-  const { rules } = await json(`${projectPath()}/alert-rules`);
+  const [{ rules }, { teams }] = await Promise.all([json(`${projectPath()}/alert-rules`), json('/teams').catch(() => ({ teams: [] }))]);
   const editable = can('project:write');
   card.innerHTML = `<h3>Alert rules</h3><p class="issue-meta">Send alerts to chat tools, webhooks, or email when issues appear, come back, spike, or pass an event count. Every instance shares the cooldown, so each alert is sent once.</p>
-  ${rules.length ? `<div class="list">${rules.map((rule) => `<div class="list-row"><div><strong>${esc(rule.name)}</strong>${rule.enabled ? '' : '<span class="tag">Paused</span>'}<span class="issue-meta">${esc(ruleSummary(rule))}</span></div>${editable ? `<div class="row-actions"><label class="check"><input type="checkbox" data-rule-toggle="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}> On</label><button class="secondary" data-rule-test="${esc(rule.id)}">Send test</button><button class="secondary danger" data-rule-delete="${esc(rule.id)}">Delete</button></div>` : ''}</div>`).join('')}</div>` : '<p class="issue-meta">No rules yet.</p>'}
+  ${rules.length ? `<div class="list">${rules.map((rule) => `<div class="list-row"><div><strong>${esc(rule.name)}</strong>${rule.enabled ? '' : '<span class="tag">Paused</span>'}<span class="issue-meta">${esc(ruleSummary(rule, teams))}</span></div>${editable ? `<div class="row-actions"><label class="check"><input type="checkbox" data-rule-toggle="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}> On</label><button class="secondary" data-rule-test="${esc(rule.id)}">Send test</button><button class="secondary danger" data-rule-delete="${esc(rule.id)}">Delete</button></div>` : ''}</div>`).join('')}</div>` : '<p class="issue-meta">No rules yet.</p>'}
   ${editable ? `<details class="rule-create"${rules.length ? '' : ' open'}><summary>New alert rule</summary><form id="rule-form" class="stack-form rule-form">
     <label>Name<input name="name" required maxlength="100" placeholder="e.g. Production errors to #oncall"></label>
     <fieldset><legend>When</legend>${Object.entries(RULE_TRIGGERS).map(([key, label]) => `<label class="check"><input type="checkbox" name="trigger" value="${key}" ${key === 'new' ? 'checked' : ''}> ${label}</label>`).join('')}
@@ -480,7 +496,8 @@ async function renderAlertRules() {
     <fieldset><legend>Send to</legend><label>Channel<select name="type">${Object.entries(CHANNEL_LABELS).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select></label>
       <label data-field="url">Webhook URL<input name="url" type="url" placeholder="https://hooks.slack.com/services/…"></label>
       <label data-field="secret" hidden>Signing secret (optional)<input name="secret" autocomplete="off"></label>
-      <label data-field="recipients" hidden>Recipients, one per line<textarea name="recipients" rows="2" placeholder="oncall@example.com"></textarea></label></fieldset>
+      <label data-field="recipients" hidden>Recipients, one per line<textarea name="recipients" rows="2" placeholder="oncall@example.com"></textarea></label>
+      ${teams.length ? `<div data-field="teams" hidden class="check-group"><span class="issue-meta">And the members of these teams</span>${teams.map((team) => `<label class="check"><input type="checkbox" name="team" value="${esc(team.id)}"> #${esc(team.slug)}</label>`).join('')}</div>` : ''}</fieldset>
     <label>Cooldown in minutes<input name="cooldownMinutes" type="number" min="0" max="10080" value="30"></label>
     <button>Create rule</button><p class="issue-meta">Webhook URLs and secrets are encrypted at rest and never shown again. Alerts include the error title and URL, so send them only to trusted channels.</p></form></details>` : ''}`;
   if (!editable) return;
@@ -489,6 +506,7 @@ async function renderAlertRules() {
     const type = form.elements.type.value;
     form.querySelector('[data-field=url]').hidden = type === 'email';
     form.querySelector('[data-field=recipients]').hidden = type !== 'email';
+    if (form.querySelector('[data-field=teams]')) form.querySelector('[data-field=teams]').hidden = type !== 'email';
     form.querySelector('[data-field=secret]').hidden = !SIGNED_CHANNELS.includes(type);
     form.elements.url.placeholder = URL_EXAMPLES[type] || '';
   };
@@ -500,7 +518,7 @@ async function renderAlertRules() {
     const type = data.get('type');
     const events = Number(data.get('frequencyEvents')); const minutes = Number(data.get('frequencyMinutes'));
     const channel = type === 'email'
-      ? { type, recipients: String(data.get('recipients')).split(/[\s,;]+/).filter(Boolean) }
+      ? { type, recipients: String(data.get('recipients')).split(/[\s,;]+/).filter(Boolean), teams: data.getAll('team') }
       : { type, url: String(data.get('url')).trim(), ...(SIGNED_CHANNELS.includes(type) && data.get('secret') ? { secret: String(data.get('secret')) } : {}) };
     const body = {
       name: data.get('name'), triggers: data.getAll('trigger'), levels: data.getAll('level'),
@@ -672,20 +690,26 @@ async function showMembers() {
   showView('members');
   const me = state.session.user;
   const isOwner = me.role === 'owner';
-  const [users, invites, settings] = await Promise.all([json('/users'), json('/invites'), isOwner ? json('/instance/settings') : Promise.resolve(null)]);
+  const [users, invites, settings, teamData] = await Promise.all([json('/users'), json('/invites'), isOwner ? json('/instance/settings') : Promise.resolve(null), json('/teams')]);
+  const { teams, projectAccess } = teamData;
+  const teamSlugs = (ids) => ids.map((id) => `#${teams.find((team) => team.id === id)?.slug || 'deleted team'}`).join(', ');
+  const userTeams = (user) => teams.filter((team) => team.members.some((member) => member.id === user.id));
   const roleOptions = (selected) => Object.entries(ROLE_LABELS).filter(([role]) => isOwner || role !== 'owner').map(([role, label]) => `<option value="${role}" ${role === selected ? 'selected' : ''}>${label}</option>`).join('');
   const editable = (user) => user.id !== me.id && (isOwner || user.role !== 'owner');
   $('#members-view').innerHTML = `<div class="setup-grid">
-  <section class="card"><h3>Invite member</h3><form id="invite-create" class="stack-form"><label>Email<input name="email" type="email" required></label><label>Role<select name="role">${roleOptions('member')}</select></label>${state.session.passwordReset ? '<label class="check"><input type="checkbox" name="sendEmail" checked> Send invitation email</label>' : ''}<button>Invite</button></form><p class="issue-meta">Invitation links are valid for 7 days and can be used once.${state.session.passwordReset ? '' : ' Email is not configured on the server, so send the link through a trusted channel.'}</p><div id="invite-created"></div></section>
-  ${settings ? `<section class="card"><h3>Security policy</h3><label class="check"><input type="checkbox" id="require-2fa" ${settings.require2fa ? 'checked' : ''}> Require two-factor authentication for all members</label><p class="issue-meta">When enabled, members who sign in with a password must set up two-factor authentication before continuing. Turn it on for your own account first.</p><h3 class="subhead">Email</h3><p class="issue-meta">${settings.email.configured ? (settings.email.links ? 'SMTP is configured. Email alerts, password reset, and invitation emails are available.' : 'SMTP is configured, but TRACESPIDER_PUBLIC_URL is not set, so password reset and invitation emails are unavailable.') : 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM to send email alerts, password reset emails, and invitations.'}</p>${settings.email.configured ? '<button class="secondary" id="email-test">Send me a test email</button>' : ''}</section>` : ''}
-  <section class="card wide"><h3>Members</h3><div class="list">${users.users.map((user) => `<div class="list-row"><div><strong>${esc(user.name)}</strong> ${user.id === me.id ? '<span class="tag">You</span>' : ''}${user.disabled ? '<span class="tag">Disabled</span>' : ''}<span class="issue-meta">${esc(user.email)} · ${user.twoFactorEnabled ? 'Two-factor on' : 'Two-factor off'}</span></div>${editable(user) ? `<div class="row-actions"><select data-role="${esc(user.id)}">${roleOptions(user.role)}</select>${user.twoFactorEnabled ? `<button class="secondary" data-reset2fa="${esc(user.id)}">Reset two-factor</button>` : ''}<button class="secondary ${user.disabled ? '' : 'danger'}" data-disable="${esc(user.id)}" data-disabled="${user.disabled}">${user.disabled ? 'Enable' : 'Disable'}</button></div>` : `<span class="issue-meta">${esc(ROLE_LABELS[user.role])}</span>`}</div>`).join('')}</div></section>
-  <section class="card wide"><h3>Pending invitations</h3>${invites.invites.length ? `<div class="list">${invites.invites.map((invite) => `<div class="list-row"><div><strong>${esc(invite.email)}</strong><span class="issue-meta">${esc(ROLE_LABELS[invite.role])} · Expires ${time(invite.expiresAt)}</span></div><button class="secondary danger" data-revoke-invite="${esc(invite.id)}">Revoke</button></div>`).join('')}</div>` : '<p class="issue-meta">No pending invitations.</p>'}</section></div>`;
+  <section class="card"><h3>Invite member</h3><form id="invite-create" class="stack-form"><label>Email<input name="email" type="email" required></label><label>Role<select name="role">${roleOptions('member')}</select></label>${teams.length ? `<fieldset><legend>Teams (optional)</legend>${teams.map((team) => `<label class="check"><input type="checkbox" name="team" value="${esc(team.id)}"> ${esc(team.name)} <code>#${esc(team.slug)}</code></label>`).join('')}</fieldset>` : ''}${state.session.passwordReset ? '<label class="check"><input type="checkbox" name="sendEmail" checked> Send invitation email</label>' : ''}<button>Invite</button></form><p class="issue-meta">Invitation links are valid for 7 days and can be used once.${state.session.passwordReset ? '' : ' Email is not configured on the server, so send the link through a trusted channel.'}</p><div id="invite-created"></div></section>
+  ${settings ? `<section class="card"><h3>Security policy</h3><label class="check"><input type="checkbox" id="require-2fa" ${settings.require2fa ? 'checked' : ''}> Require two-factor authentication for all members</label><p class="issue-meta">When enabled, members who sign in with a password must set up two-factor authentication before continuing. Turn it on for your own account first.</p><label class="field">Project access<select id="project-access"><option value="open" ${settings.projectAccess === 'open' ? 'selected' : ''}>Everyone sees every project</option><option value="teams" ${settings.projectAccess === 'teams' ? 'selected' : ''}>Members and viewers see only their teams' projects</option></select></label><p class="issue-meta">Owners and admins always see every project. With access limited to teams, projects without a team are visible only to them, and API tokens shrink to what their owner can see.</p><h3 class="subhead">Email</h3><p class="issue-meta">${settings.email.configured ? (settings.email.links ? 'SMTP is configured. Email alerts, password reset, and invitation emails are available.' : 'SMTP is configured, but TRACESPIDER_PUBLIC_URL is not set, so password reset and invitation emails are unavailable.') : 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM to send email alerts, password reset emails, and invitations.'}</p>${settings.email.configured ? '<button class="secondary" id="email-test">Send me a test email</button>' : ''}</section>` : ''}
+  <section class="card wide" id="teams-card"><h3>Teams</h3><p class="issue-meta">${projectAccess === 'teams' ? 'Members and viewers see only the projects of their teams.' : `Everyone sees every project. Teams can still be assigned issues and receive email alerts.${isOwner ? ' Limit project access to teams under Security policy.' : ''}`}</p>
+  <form id="team-create" class="inline-form"><input name="name" required maxlength="100" placeholder="New team, e.g. Checkout" aria-label="Team name"><button>Create team</button></form>
+  ${teams.length ? `<div class="list">${teams.map((team) => teamRow(team, users.users)).join('')}</div>` : '<p class="issue-meta">No teams yet.</p>'}</section>
+  <section class="card wide"><h3>Members</h3><div class="list">${users.users.map((user) => `<div class="list-row"><div><strong>${esc(user.name)}</strong> ${user.id === me.id ? '<span class="tag">You</span>' : ''}${user.disabled ? '<span class="tag">Disabled</span>' : ''}<span class="issue-meta">${esc(user.email)} · ${user.twoFactorEnabled ? 'Two-factor on' : 'Two-factor off'}${userTeams(user).length ? ` · ${esc(userTeams(user).map((team) => `#${team.slug}`).join(', '))}` : ''}</span></div>${editable(user) ? `<div class="row-actions"><select data-role="${esc(user.id)}">${roleOptions(user.role)}</select>${user.twoFactorEnabled ? `<button class="secondary" data-reset2fa="${esc(user.id)}">Reset two-factor</button>` : ''}<button class="secondary ${user.disabled ? '' : 'danger'}" data-disable="${esc(user.id)}" data-disabled="${user.disabled}">${user.disabled ? 'Enable' : 'Disable'}</button></div>` : `<span class="issue-meta">${esc(ROLE_LABELS[user.role])}</span>`}</div>`).join('')}</div></section>
+  <section class="card wide"><h3>Pending invitations</h3>${invites.invites.length ? `<div class="list">${invites.invites.map((invite) => `<div class="list-row"><div><strong>${esc(invite.email)}</strong><span class="issue-meta">${esc(ROLE_LABELS[invite.role])}${invite.teamIds?.length ? ` · ${esc(teamSlugs(invite.teamIds))}` : ''} · Expires ${time(invite.expiresAt)}</span></div><button class="secondary danger" data-revoke-invite="${esc(invite.id)}">Revoke</button></div>`).join('')}</div>` : '<p class="issue-meta">No pending invitations.</p>'}</section></div>`;
 
   $('#invite-create').onsubmit = async (event) => {
     event.preventDefault();
     try {
       const data = formData(event.target);
-      const result = await send('/invites', 'POST', { email: data.email, role: data.role, sendEmail: data.sendEmail === 'on' });
+      const result = await send('/invites', 'POST', { email: data.email, role: data.role, teamIds: new FormData(event.target).getAll('team'), sendEmail: data.sendEmail === 'on' });
       await showMembers();
       const status = result.emailed ? `Invitation email sent to ${esc(result.invite.email)}. You can also copy the link:` : result.emailError ? `<span class="error-text">Could not send the invitation email: ${esc(result.emailError)}</span>. Copy the link and send it yourself:` : 'Invitation link (shown only once):';
       $('#invite-created').innerHTML = `<div class="notice"><strong>${status}</strong><pre class="code">${esc(result.url)}</pre><button class="secondary" id="copy-invite">Copy</button></div>`;
@@ -710,10 +734,44 @@ async function showMembers() {
   if ($('#email-test')) $('#email-test').onclick = async () => {
     try { const result = await send('/instance/email/test', 'POST', {}); toast(`Test email sent to ${result.to}`); } catch (error) { toast(error.message); }
   };
+  if ($('#project-access')) $('#project-access').onchange = async (event) => {
+    try { await send('/instance/settings', 'PATCH', { projectAccess: event.target.value }); toast(event.target.value === 'teams' ? 'Members and viewers now see only their teams\' projects' : 'Everyone now sees every project'); }
+    catch (error) { toast(error.message); }
+    showMembers();
+  };
+  bindTeams();
   if ($('#require-2fa')) $('#require-2fa').onchange = async (event) => {
     try { await send('/instance/settings', 'PATCH', { require2fa: event.target.checked }); toast(event.target.checked ? 'Two-factor authentication is now required for all members' : 'Two-factor authentication is no longer required'); }
     catch (error) { event.target.checked = !event.target.checked; toast(error.message); }
   };
+}
+
+function teamRow(team, users) {
+  const outside = users.filter((user) => !user.disabled && !team.members.some((member) => member.id === user.id));
+  const projects = state.projects.filter((project) => team.projectIds.includes(project.id));
+  const others = state.projects.filter((project) => !team.projectIds.includes(project.id));
+  const chip = (label, attribute, id) => `<span class="chip">${esc(label)}<button type="button" class="chip-remove" ${attribute}="${esc(id)}" data-team="${esc(team.id)}" aria-label="Remove ${esc(label)}">×</button></span>`;
+  return `<div class="team-row"><div class="team-head"><div><strong>${esc(team.name)}</strong> <code>#${esc(team.slug)}</code></div><button class="secondary danger" data-team-delete="${esc(team.id)}">Delete</button></div>
+    <div class="chips"><span class="chip-label">Members</span>${team.members.map((member) => chip(member.disabled ? `${member.name} (disabled)` : member.name, 'data-member-remove', member.id)).join('') || '<span class="issue-meta">None</span>'}${outside.length ? `<select data-member-add="${esc(team.id)}" aria-label="Add a member to ${esc(team.name)}"><option value="">Add member…</option>${outside.map((user) => `<option value="${esc(user.id)}">${esc(user.name)}</option>`).join('')}</select>` : ''}</div>
+    <div class="chips"><span class="chip-label">Projects</span>${projects.map((project) => chip(project.name, 'data-project-remove', project.id)).join('') || '<span class="issue-meta">None</span>'}${others.length ? `<select data-project-add="${esc(team.id)}" aria-label="Give ${esc(team.name)} access to a project"><option value="">Add project…</option>${others.map((project) => `<option value="${esc(project.id)}">${esc(project.name)}</option>`).join('')}</select>` : ''}</div></div>`;
+}
+
+function bindTeams() {
+  const view = $('#members-view');
+  const call = async (path, method, message) => { try { await send(path, method); toast(message); } catch (error) { toast(error.message); } state.assignees = null; showMembers(); };
+  $('#team-create').onsubmit = async (event) => {
+    event.preventDefault();
+    try { await send('/teams', 'POST', { name: formData(event.target).name }); toast('Team created'); } catch (error) { toast(error.message); }
+    showMembers();
+  };
+  view.querySelectorAll('[data-member-add]').forEach((select) => { select.onchange = () => select.value && call(`/teams/${select.dataset.memberAdd}/members/${select.value}`, 'PUT', 'Member added'); });
+  view.querySelectorAll('[data-project-add]').forEach((select) => { select.onchange = () => select.value && call(`/teams/${select.dataset.projectAdd}/projects/${select.value}`, 'PUT', 'Project added'); });
+  view.querySelectorAll('[data-member-remove]').forEach((button) => { button.onclick = () => call(`/teams/${button.dataset.team}/members/${button.dataset.memberRemove}`, 'DELETE', 'Member removed'); });
+  view.querySelectorAll('[data-project-remove]').forEach((button) => { button.onclick = () => call(`/teams/${button.dataset.team}/projects/${button.dataset.projectRemove}`, 'DELETE', 'Project removed'); });
+  view.querySelectorAll('[data-team-delete]').forEach((button) => { button.onclick = async () => {
+    if (!await ask({ title: 'Delete team', text: 'Members lose the project access this team gave them, and issues assigned to it become unassigned.', submit: 'Delete' })) return;
+    call(`/teams/${button.dataset.teamDelete}`, 'DELETE', 'Team deleted');
+  }; });
 }
 
 // ---- Audit log ----

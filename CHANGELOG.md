@@ -50,6 +50,11 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Every agent job writes a root-cause analysis, shown on the issue page and in the PR description, and `agent.mode: "analysis"` asks only for the analysis without changing code.
 - The AI reproduction log and agent prompts name the release where the issue started, its commit and the release before it, a `git log` command for the changes in between that touched the failing files, and earlier fix attempts with their outcome.
 - Fix PRs are tracked: a merged fix resolves its issue in the next release and is recorded in the audit log (turn this off with `agent.resolveOnMerge: false`), and a closed PR or a fix whose error came back allows a new attempt.
+- Teams: owners and admins create teams, add members, and give teams access to projects on the new **Members and teams** page or through `/api/v1/teams`. Invitations and new projects can name teams.
+- Project access can be limited to teams: members and viewers then see only their teams' projects, while owners and admins see all. API tokens shrink to what their owner can see. Set it under Security policy or with `projectAccess` in `/api/v1/instance/settings`; by default everyone still sees every project.
+- Issues can be assigned to a team (`"assignee": "team:<id>"`), and searched with `assigned:#team-slug` and `assigned:my_teams`.
+- Email alert channels can send to the active members of teams.
+- `TRACESPIDER_OIDC_TEAM_MAP` syncs team memberships from identity provider groups at every single sign-on.
 - Sentry SDKs can report to TraceSpider by changing only the DSN. Each project gets a numeric ID for the Sentry DSN, which the Setup page shows and project creation returns as `sentryDsn`. Sentry sessions count toward the crash-free session rate, older Sentry SDKs can post to `/api/:projectId/store/`, and rate-limited responses tell Sentry SDKs to pause.
 
 ### Changed
@@ -58,6 +63,9 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - An issue whose fix PR was closed without merging, or whose merged fix didn't stop the error, can get a new agent job. Before, any earlier job with a PR blocked new ones.
 - The issue page's agent button is now **Run agent**, and agent runs show where they ran, the PR state, the workflow run, and the analysis.
 - Project agent settings are validated: `agent.runner`, `agent.mode`, `agent.resolveOnMerge`, and `agent.github` reject unknown values.
+- `GET /api/v1/assignees` also returns teams, and with `projectId` lists only the accounts and teams that can open that project. Issues can only be assigned to accounts that can open their project.
+- `is:assigned` and `is:unassigned` count team assignments, and API tokens can only be limited to projects their creator can see.
+- Email alert channels need recipients, teams, or both, instead of at least one recipient.
 
 - Ingest writes each batch with a fixed number of multi-row statements, however many issues it touches, so batches with many different errors are stored several times faster on Postgres. With Postgres, each instance now writes up to `TRACESPIDER_INGEST_CONCURRENCY` (default 4) batches in parallel. The health endpoint's `ingestPending` now also counts events that are being written.
 - The dashboard, documentation, and all other user-facing text are now in English.

@@ -445,7 +445,8 @@ export class Store {
       const ignored = change.status === 'ignored' ? change.ignoreUntil : undefined;
       params.push(change.status, resolved?.mode ?? null, resolved?.release ?? null, ignored?.time ?? null, ignored?.event_count ?? null, ignored?.affected_users ?? null);
     }
-    if (change.assigneeId !== undefined) { sets.push('assignee_id=?'); params.push(change.assigneeId); }
+    // Assigning an account clears the team, and the other way around.
+    if (change.assigneeId !== undefined || change.assigneeTeamId !== undefined) { sets.push('assignee_id=?', 'assignee_team_id=?'); params.push(change.assigneeId ?? null, change.assigneeTeamId ?? null); }
     if (!sets.length) return this.getIssue(projectId, id);
     const rows = await this.db.query<Record<string, unknown>>(`UPDATE issues SET ${sets.join(',')} WHERE project_id=? AND id=? RETURNING *`, [...params, projectId, id]);
     return rows[0] ? issueFrom(rows[0]) : null;
@@ -479,9 +480,14 @@ export class Store {
       else if (condition.kind === 'time') { where.push(`${condition.column}${condition.op}?`); params.push(condition.value); }
       else if (condition.kind === 'assignee') {
         const not = condition.negate ? 'NOT ' : '';
-        if (condition.value === 'none') where.push(`assignee_id IS ${condition.negate ? 'NOT ' : ''}NULL`);
-        else if (condition.value === 'any') where.push(`assignee_id IS ${condition.negate ? '' : 'NOT '}NULL`);
+        if (condition.value === 'none') where.push(`${not}(assignee_id IS NULL AND assignee_team_id IS NULL)`);
+        else if (condition.value === 'any') where.push(`${not}(assignee_id IS NOT NULL OR assignee_team_id IS NOT NULL)`);
         else if (condition.value === 'me') { where.push(viewer.userId ? `${not}COALESCE(assignee_id,'')=?` : '1=0'); if (viewer.userId) params.push(viewer.userId); }
+        else if (condition.value === 'my_teams') {
+          where.push(viewer.userId ? `${not}COALESCE(assignee_team_id,'') IN (SELECT team_id FROM team_members WHERE user_id=?)` : '1=0');
+          if (viewer.userId) params.push(viewer.userId);
+        }
+        else if (condition.value.startsWith('#')) { where.push(`${not}COALESCE(assignee_team_id,'') IN (SELECT id FROM teams WHERE slug=?)`); params.push(condition.value.slice(1).toLowerCase()); }
         else { where.push(`${not}COALESCE(assignee_id,'') IN (SELECT id FROM users WHERE email=?)`); params.push(condition.value.toLowerCase()); }
       }
       else {
@@ -865,6 +871,8 @@ export interface IssueChange {
   ignoreUntil?: Issue['ignore_until'];
   /** null unassigns. */
   assigneeId?: string | null;
+  /** Assigns a team instead of an account; null unassigns. */
+  assigneeTeamId?: string | null;
 }
 /** Resets release resolutions and ignore conditions when an issue reopens. */
 const CLEARED_FIELDS = ['resolved_mode', 'resolved_release', 'ignore_until', 'ignore_event_count', 'ignore_affected_users'];
@@ -979,7 +987,7 @@ function issueFrom(row: Record<string, unknown>): Issue {
     level: row.level as Issue['level'], status: row.status as Issue['status'], first_seen: text(row.first_seen), last_seen: text(row.last_seen),
     event_count: Number(row.event_count), affected_users: Number(row.affected_users), last_event_id: text(row.last_event_id),
     first_release: optional(row.first_release), last_release: optional(row.last_release), environment: optional(row.environment),
-    assignee_id: optional(row.assignee_id),
+    assignee_id: optional(row.assignee_id), assignee_team_id: optional(row.assignee_team_id),
   };
   if (row.resolved_mode != null && row.resolved_release != null) issue.resolved_in = { mode: row.resolved_mode as 'release' | 'next_release', release: text(row.resolved_release) };
   if (row.ignore_until != null || row.ignore_event_count != null || row.ignore_affected_users != null) {

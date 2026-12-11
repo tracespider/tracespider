@@ -14,6 +14,7 @@ import { oidcConfigFromEnv, registerOidc, type OidcConfig } from './auth/oidc.js
 import { registerPasskeys } from './auth/passkeys.js';
 import { bootstrapAdmin, registerAuth, validEmail } from './auth/routes.js';
 import { AuthStore } from './auth/store.js';
+import { registerTeams } from './auth/teams.js';
 import { assertLegacyToken, parseTrustProxy, resolveSecretKey, type TrustProxy } from './config.js';
 import { isInboundNoise, isLikelyExternalError } from './filters.js';
 import { IngestQueue, QueueFullError } from './ingest-queue.js';
@@ -102,6 +103,7 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
   if (!passwordLogin && !oidc) throw new Error('TRACESPIDER_AUTH_PASSWORD_ENABLED=false requires OIDC single sign-on to be configured.');
   const auth = registerAuth(app, { store, authStore, secrets, legacyToken, publicUrl, mailer, passwordLogin });
   registerPasskeys(app, { authStore, internals: auth.internals, secrets, publicUrl });
+  registerTeams(app, { auth, authStore, store });
   if (oidc) {
     registerOidc(app, { config: oidc, authStore, internals: auth.internals, secrets, publicUrl: publicUrl! });
     app.log.info(`OIDC single sign-on enabled (${oidc.issuer}); redirect URI: ${publicUrl!.replace(/\/$/, '')}/api/v1/auth/oidc/callback`);
@@ -137,9 +139,11 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     return allowed;
   };
   const issueLink = (projectId: string, issueId: string) => publicUrl ? `${publicUrl.replace(/\/$/, '')}/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}` : undefined;
+  const teamEmails = (teamIds: string[]) => authStore.teamMemberEmails(teamIds);
+  const teamIdSet = async () => new Set((await authStore.listTeams()).map((team) => team.id));
   const sendToRule = (rule: AlertRule, message: AlertMessage, request: FastifyRequest) => {
     for (const channel of rule.channels) {
-      void deliver(channel, { ...message, rule: { id: rule.id, name: rule.name } }, { mailer }).catch((error) => request.log.warn({ error, rule: rule.id, channel: channel.type }, 'Alert rule delivery failed'));
+      void deliver(channel, { ...message, rule: { id: rule.id, name: rule.name } }, { mailer, teamEmails }).catch((error) => request.log.warn({ error, rule: rule.id, channel: channel.type }, 'Alert rule delivery failed'));
     }
   };
   const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
@@ -426,15 +430,21 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     projects: (await store.listProjects()).filter((item) => auth.canAccessProject(request.principal!, item.id)).map(publicProject),
   }));
   app.post('/api/v1/projects', { preHandler: auth.require('project:write') }, async (request, reply) => {
-    const body = request.body as { name?: string; settings?: Project['settings'] };
+    const body = request.body as { name?: string; settings?: Project['settings']; teamIds?: unknown };
     if (request.principal!.projectIds) return reply.code(403).send({ error: 'Project-restricted tokens cannot create projects', code: 'forbidden' });
+    if (body?.teamIds !== undefined && (!Array.isArray(body.teamIds) || body.teamIds.length > 20)) return reply.code(400).send({ error: 'teamIds must be a list of team IDs' });
+    const teamIds = [...new Set((body?.teamIds as unknown[] | undefined ?? []).map(String))];
+    const knownTeams = teamIds.length ? await teamIdSet() : new Set<string>();
+    const unknownTeam = teamIds.find((id) => !knownTeams.has(id));
+    if (unknownTeam) return reply.code(400).send({ error: `Unknown team: ${unknownTeam}` });
     if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
     if (!body?.name?.trim()) return reply.code(400).send({ error: 'name is required' });
     const problem = settingsProblem(body.settings);
     if (problem) return reply.code(400).send({ error: problem });
     normalizeGitHub(body.settings);
     const created = await store.createProject(body.name.trim().slice(0, 128), body.settings);
-    await auth.audit(request, 'project.created', created.id, { name: created.name });
+    for (const teamId of teamIds) await authStore.addTeamProject(teamId, created.id);
+    await auth.audit(request, 'project.created', created.id, { name: created.name, teamIds: teamIds.length ? teamIds : undefined });
     return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl), sentryDsn: sentryDsn(request, created, publicUrl) });
   });
   app.patch('/api/v1/projects/:projectId', { preHandler: auth.require('project:write') }, async (request, reply) => {
@@ -492,26 +502,36 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     return { events: await store.listEvents(current.id, issueId, Number(query.limit) || 20, query.before) };
   });
   // Active accounts that issues can be assigned to.
-  app.get('/api/v1/assignees', { preHandler: auth.require('issue:read') }, async () => ({
-    assignees: (await authStore.listUsers()).filter((user) => !user.disabled_at).map((user) => ({ id: user.id, name: user.name, email: user.email })),
-  }));
+  /** Active accounts and teams that issues can be assigned to; with `projectId`, only those that can open that project. */
+  app.get('/api/v1/assignees', { preHandler: auth.require('issue:read') }, async (request, reply) => {
+    const { projectId } = request.query as { projectId?: string };
+    if (projectId !== undefined && !auth.canAccessProject(request.principal!, projectId)) return reply.code(403).send({ error: 'You cannot access this project', code: 'forbidden' });
+    const [users, teams] = await Promise.all([authStore.listUsers(), authStore.listTeams()]);
+    const active = users.filter((user) => !user.disabled_at);
+    const userAllowed = await Promise.all(active.map((user) => projectId === undefined || auth.userCanAccessProject(user, projectId)));
+    const limited = projectId !== undefined && await auth.projectAccess() === 'teams';
+    return {
+      assignees: active.filter((_, index) => userAllowed[index]).map((user) => ({ id: user.id, name: user.name, email: user.email })),
+      teams: teams.filter((team) => !limited || team.project_ids.includes(projectId!)).map((team) => ({ id: team.id, slug: team.slug, name: team.name })),
+    };
+  });
   app.patch('/api/v1/projects/:projectId/issues/:issueId', { preHandler: auth.require('issue:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId } = request.params as { issueId: string };
     const body = (request.body ?? {}) as { status?: unknown; assignee?: unknown; resolveIn?: unknown; ignoreUntil?: unknown };
     const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
-    const change = await issueChange(issue, body);
+    const change = await issueChange(current, issue, body);
     if ('error' in change) return reply.code(400).send({ error: change.error });
     const updated = await store.updateIssue(current.id, issueId, change);
     if (!updated) return reply.code(404).send({ error: 'Issue not found' });
     if (change.status) await auth.audit(request, 'issue.status_changed', issue.id, { projectId: current.id, status: change.status, resolvedIn: change.resolvedIn, ignoreUntil: change.ignoreUntil });
-    if (change.assigneeId !== undefined) await auth.audit(request, 'issue.assigned', issue.id, { projectId: current.id, assigneeId: change.assigneeId });
+    if (change.assigneeId !== undefined || change.assigneeTeamId !== undefined) await auth.audit(request, 'issue.assigned', issue.id, { projectId: current.id, assigneeId: change.assigneeId ?? null, assigneeTeamId: change.assigneeTeamId ?? undefined });
     return { issue: updated };
   });
 
   /** Validates a PATCH body and turns relative ignore conditions ("100 more events") into absolute thresholds. */
-  const issueChange = async (issue: Issue, body: { status?: unknown; assignee?: unknown; resolveIn?: unknown; ignoreUntil?: unknown }): Promise<IssueChange | { error: string }> => {
+  const issueChange = async (current: Project, issue: Issue, body: { status?: unknown; assignee?: unknown; resolveIn?: unknown; ignoreUntil?: unknown }): Promise<IssueChange | { error: string }> => {
     const change: IssueChange = {};
     if (body.status !== undefined) {
       if (typeof body.status !== 'string' || !['unresolved', 'resolved', 'ignored'].includes(body.status)) return { error: 'status must be unresolved, resolved, or ignored' };
@@ -543,13 +563,20 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     }
     if (body.assignee !== undefined) {
       if (body.assignee === null) change.assigneeId = null;
-      else {
+      else if (typeof body.assignee === 'string' && body.assignee.startsWith('team:')) {
+        const team = await authStore.getTeam(body.assignee.slice(5));
+        if (!team) return { error: 'assignee "team:<id>" must name an existing team' };
+        // With access limited to teams, an issue can only go to a team that can see its project.
+        if (await auth.projectAccess() === 'teams' && !team.project_ids.includes(current.id)) return { error: `Team ${team.slug} has no access to this project` };
+        change.assigneeTeamId = team.id;
+      } else {
         const user = typeof body.assignee === 'string' ? await authStore.getUser(body.assignee) : null;
-        if (!user || user.disabled_at) return { error: 'assignee must be the ID of an active account, or null' };
+        if (!user || user.disabled_at) return { error: 'assignee must be the ID of an active account, "team:<team id>", or null' };
+        if (!await auth.userCanAccessProject(user, current.id)) return { error: `${user.email} cannot access this project` };
         change.assigneeId = user.id;
       }
     }
-    if (!change.status && change.assigneeId === undefined) return { error: 'Provide status, assignee, or both' };
+    if (!change.status && change.assigneeId === undefined && change.assigneeTeamId === undefined) return { error: 'Provide status, assignee, or both' };
     return change;
   };
   app.get('/api/v1/projects/:projectId/replays/:replayId', { preHandler: auth.require('issue:read') }, async (request, reply) => {
@@ -590,7 +617,7 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
   app.post('/api/v1/projects/:projectId/alert-rules', { preHandler: auth.require('project:write') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     if ((await store.listAlertRules(current.id)).length >= 50) return reply.code(400).send({ error: 'A project can have at most 50 alert rules' });
-    const parsed = parseRule(request.body);
+    const parsed = parseRule(request.body, undefined, await teamIdSet());
     if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
     const rule = await store.saveAlertRule(current.id, parsed);
     await auth.audit(request, 'alert_rule.created', rule.id, { projectId: current.id, name: rule.name });
@@ -600,7 +627,7 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     const current = await project(request, reply); if (!current) return;
     const existing = await store.getAlertRule(current.id, (request.params as { ruleId: string }).ruleId);
     if (!existing) return reply.code(404).send({ error: 'Alert rule not found' });
-    const parsed = parseRule(request.body, existing);
+    const parsed = parseRule(request.body, existing, await teamIdSet());
     if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
     const rule = await store.saveAlertRule(current.id, { ...parsed, id: existing.id });
     await auth.audit(request, 'alert_rule.updated', rule.id, { projectId: current.id, name: rule.name });
@@ -622,7 +649,7 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     const issue: Issue = { id: 'test', project_id: current.id, fingerprint: 'test', title: 'TypeError: This is a test alert from TraceSpider', culprit: 'testAlert (src/alerts.ts)', level: 'error', status: 'unresolved', first_seen: now, last_seen: now, event_count: 1, affected_users: 1, last_event_id: 'test', environment: 'production' };
     const event = { event_id: 'test', timestamp: now, platform: 'javascript', level: 'error', environment: 'production', sdk: { name: 'tracespider.test', version: '0' }, tags: {}, contexts: {}, breadcrumbs: [], project_id: current.id, issue_id: 'test', received_at: now } as StoredEvent;
     const results = await Promise.all(rule.channels.map(async (channel) => {
-      try { await deliver(channel, { project: current, issue, event, trigger: 'new', rule: { id: rule.id, name: rule.name } }, { mailer }); return { channel: channel.id, type: channel.type, ok: true }; }
+      try { await deliver(channel, { project: current, issue, event, trigger: 'new', rule: { id: rule.id, name: rule.name } }, { mailer, teamEmails }); return { channel: channel.id, type: channel.type, ok: true }; }
       catch (error) { return { channel: channel.id, type: channel.type, ok: false, error: error instanceof Error ? error.message : String(error) }; }
     }));
     return { results };

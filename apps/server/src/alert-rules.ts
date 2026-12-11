@@ -9,7 +9,8 @@ export const CHANNEL_TYPES = ['webhook', 'slack', 'discord', 'teams', 'feishu', 
 export type ChannelType = typeof CHANNEL_TYPES[number];
 
 /** A stored channel. `url` and `secret` are credentials and are encrypted at rest; the API only shows a masked target. */
-export interface AlertChannel { id: string; type: ChannelType; url?: string; secret?: string; recipients?: string[] }
+/** Email channels send to `recipients` and to the active members of `teams` (team IDs) at the time of the alert. */
+export interface AlertChannel { id: string; type: ChannelType; url?: string; secret?: string; recipients?: string[]; teams?: string[] }
 export interface AlertRuleConfig {
   /** Issue events that fire the rule. */
   triggers: EventTrigger[];
@@ -23,7 +24,7 @@ export interface AlertRuleConfig {
   cooldownMinutes: number;
 }
 export interface AlertRule { id: string; project_id: string; name: string; enabled: boolean; config: AlertRuleConfig; channels: AlertChannel[]; created_at: string; updated_at: string }
-export interface PublicChannel { id: string; type: ChannelType; target?: string; signed?: boolean; recipients?: string[] }
+export interface PublicChannel { id: string; type: ChannelType; target?: string; signed?: boolean; recipients?: string[]; teams?: string[] }
 
 const LEVELS = new Set<Level>(['fatal', 'error', 'warning', 'info', 'debug']);
 const EVENT_TRIGGERS = new Set<EventTrigger>(['new', 'regression', 'spike']);
@@ -38,7 +39,7 @@ const CHANNEL_HOSTS: Partial<Record<ChannelType, RegExp>> = {
 };
 
 export function publicChannel(channel: AlertChannel): PublicChannel {
-  if (channel.type === 'email') return { id: channel.id, type: channel.type, recipients: channel.recipients };
+  if (channel.type === 'email') return { id: channel.id, type: channel.type, recipients: channel.recipients ?? [], teams: channel.teams ?? [] };
   let target = '';
   try { const url = new URL(channel.url ?? ''); target = `${url.host}/…${url.href.slice(-4)}`; } catch { /* leave empty */ }
   return { id: channel.id, type: channel.type, target, signed: Boolean(channel.secret) };
@@ -50,9 +51,10 @@ export function publicRule(rule: AlertRule) {
 
 /**
  * Validates a rule from the API. Channels that name the `id` of an existing channel keep its URL and secret unless
- * new ones are given, so a rule can be edited without re-entering credentials.
+ * new ones are given, so a rule can be edited without re-entering credentials. `teamIds` are the teams email channels
+ * may send to.
  */
-export function parseRule(input: unknown, existing?: AlertRule): { name: string; enabled: boolean; config: AlertRuleConfig; channels: AlertChannel[] } | { error: string } {
+export function parseRule(input: unknown, existing?: AlertRule, teamIds: ReadonlySet<string> = new Set()): { name: string; enabled: boolean; config: AlertRuleConfig; channels: AlertChannel[] } | { error: string } {
   if (!input || typeof input !== 'object') return { error: 'Body must be an alert rule object' };
   const body = input as Record<string, unknown>;
   const name = typeof body.name === 'string' ? body.name.trim() : existing?.name;
@@ -80,17 +82,24 @@ export function parseRule(input: unknown, existing?: AlertRule): { name: string;
   if (!Array.isArray(channelInput) || !channelInput.length || channelInput.length > 10) return { error: 'channels must list 1 to 10 destinations' };
   const channels: AlertChannel[] = [];
   for (const [index, raw] of channelInput.entries()) {
-    const item = (raw ?? {}) as { id?: unknown; type?: unknown; url?: unknown; secret?: unknown; recipients?: unknown };
+    const item = (raw ?? {}) as { id?: unknown; type?: unknown; url?: unknown; secret?: unknown; recipients?: unknown; teams?: unknown };
     const previous = typeof item.id === 'string' ? existing?.channels.find((channel) => channel.id === item.id) : undefined;
     const type = (item.type ?? previous?.type) as ChannelType;
     if (!CHANNEL_TYPES.includes(type)) return { error: `channels[${index}].type must be one of ${CHANNEL_TYPES.join(', ')}` };
     const channel: AlertChannel = { id: previous?.type === type ? previous.id : randomUUID(), type };
     if (type === 'email') {
-      const recipients = item.recipients ?? previous?.recipients;
-      if (!Array.isArray(recipients) || !recipients.length || recipients.length > 20) return { error: `channels[${index}].recipients must list 1 to 20 email addresses` };
+      // Omitted fields keep their value; an empty list clears them.
+      const recipients = item.recipients ?? previous?.recipients ?? [];
+      const teams = item.teams ?? previous?.teams ?? [];
+      if (!Array.isArray(recipients) || recipients.length > 20) return { error: `channels[${index}].recipients must list up to 20 email addresses` };
+      if (!Array.isArray(teams) || teams.length > 20) return { error: `channels[${index}].teams must list up to 20 team IDs` };
+      if (!recipients.length && !teams.length) return { error: `channels[${index}] needs recipients, teams, or both` };
       const normalized = [...new Set(recipients.map((value) => String(value).trim().toLowerCase()))];
       if (normalized.some((value) => !validEmail(value))) return { error: `channels[${index}].recipients contains an invalid email address` };
-      channel.recipients = normalized;
+      const unknownTeam = teams.map(String).find((id) => !teamIds.has(id));
+      if (unknownTeam !== undefined) return { error: `channels[${index}].teams contains an unknown team: ${unknownTeam}` };
+      if (normalized.length) channel.recipients = normalized;
+      if (teams.length) channel.teams = [...new Set(teams.map(String))];
     } else {
       const url = typeof item.url === 'string' && item.url ? item.url.trim() : previous?.type === type ? previous.url : undefined;
       const problem = channelUrlProblem(type, url);
@@ -253,10 +262,13 @@ export function channelRequest(channel: AlertChannel, message: AlertMessage, now
 }
 
 /** Sends one alert to one channel. Rejects on delivery errors and on chat services that answer with an error code. */
-export async function deliver(channel: AlertChannel, message: AlertMessage, options: { mailer?: Mailer; fetch?: typeof fetch }): Promise<void> {
+export async function deliver(channel: AlertChannel, message: AlertMessage, options: { mailer?: Mailer; fetch?: typeof fetch; teamEmails?: (teamIds: string[]) => Promise<string[]> }): Promise<void> {
   if (channel.type === 'email') {
     if (!options.mailer) throw new Error('Email channel skipped: SMTP is not configured');
-    await options.mailer.send({ to: channel.recipients!, subject: `[TraceSpider] ${headline(message)}: ${message.issue.title}`.slice(0, 250), text: alertText(message) });
+    const teamRecipients = channel.teams?.length && options.teamEmails ? await options.teamEmails(channel.teams) : [];
+    const to = [...new Set([...channel.recipients ?? [], ...teamRecipients])];
+    if (!to.length) throw new Error('Email channel skipped: its teams have no active members');
+    await options.mailer.send({ to, subject: `[TraceSpider] ${headline(message)}: ${message.issue.title}`.slice(0, 250), text: alertText(message) });
     return;
   }
   const request = channelRequest(channel, message);

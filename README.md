@@ -15,7 +15,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Integrations**: Native SDK, [Sentry SDKs](#sentry-sdks) (errors and sessions, by changing only the DSN), OTLP/JSON Logs, and an MCP server for triage and fix actions.
 - **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
 - **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issue search and sorting, per-issue charts and tag breakdowns, older events, stack traces, breadcrumbs, assignment and resolve options, AI log copy, and agent actions are served by the same process.
-- **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, scoped API tokens, an audit log, and a server-side CLI for recovery.
+- **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, teams that limit which projects members see, take issue assignments, and receive email alerts (synced from identity provider groups if you like), scoped API tokens, an audit log, and a server-side CLI for recovery.
 - **Email**: Optional SMTP for email alerts, self-service password reset, and invitation emails.
 
 ## Quick start
@@ -210,7 +210,7 @@ The server derives these tags from every event: `browser` (`Chrome 126`), `brows
 
 On an issue's page (or with `PATCH /api/v1/projects/:id/issues/:issueId`), you can:
 
-- **Assign** it to an account: `{"assignee": "<user id>"}`, or `null` to unassign. `GET /api/v1/assignees` lists active accounts. Search with `assigned:me`, `assigned:alice@example.com`, `is:assigned`, or `is:unassigned`.
+- **Assign** it to an account, `{"assignee": "<user id>"}`, or to a [team](#teams-and-project-access), `{"assignee": "team:<team id>"}`; `null` unassigns. An issue has one assignee, so assigning an account replaces the team and the other way around. `GET /api/v1/assignees?projectId=<id>` lists the active accounts and teams that can open the project. Search with `assigned:me`, `assigned:alice@example.com`, `assigned:#checkout` (a team slug), `assigned:my_teams`, `is:assigned`, or `is:unassigned`.
 - **Resolve** it: `{"status": "resolved"}` reopens it on any new event. `"resolveIn": "next_release"` keeps it resolved while the current release still reports it, and reopens it on an event from a newer release. `"resolveIn": {"release": "web@1.5.0"}` reopens it on events from that release or newer. Releases are ordered by when TraceSpider first saw them, and events without a release always reopen the issue.
 - **Ignore** it: `{"status": "ignored"}` keeps it ignored for good. `"ignoreUntil": {"minutes": 60, "events": 100, "users": 10}` (any combination) reopens it when the first condition is reached: the time passes, 100 more events arrive, or 10 more users are affected.
 
@@ -230,7 +230,7 @@ Each project can have up to 50 alert rules, managed on the **Setup** page or wit
   "cooldownMinutes": 30,
   "channels": [
     { "type": "slack", "url": "https://hooks.slack.com/services/..." },
-    { "type": "email", "recipients": ["oncall@example.com"] }
+    { "type": "email", "recipients": ["oncall@example.com"], "teams": ["<team id>"] }
   ]
 }
 ```
@@ -239,7 +239,7 @@ Each project can have up to 50 alert rules, managed on the **Setup** page or wit
 - `frequency`: an issue receives at least `events` events within `minutes` (1 to 1,440), counted by when they arrive.
 - `levels` and `environments` limit the rule to matching issues; empty means all.
 - `cooldownMinutes` (default 30): each rule alerts at most once per issue and trigger in this period. Cooldowns are stored in the database, so several instances send each alert once.
-- `channels`: `slack`, `teams`, `discord`, `feishu`, `dingtalk`, and `wecom` take the incoming webhook URL that the service gives you; their URLs must be on that service's own webhook host. `webhook` posts the JSON payload described under [HTTP API](#http-api) to any HTTP(S) URL. `webhook`, `feishu`, and `dingtalk` accept an optional signing `secret`. `email` needs SMTP.
+- `channels`: `slack`, `teams`, `discord`, `feishu`, `dingtalk`, and `wecom` take the incoming webhook URL that the service gives you; their URLs must be on that service's own webhook host. `webhook` posts the JSON payload described under [HTTP API](#http-api) to any HTTP(S) URL. `webhook`, `feishu`, and `dingtalk` accept an optional signing `secret`. `email` needs SMTP and sends to its `recipients` and to the active members of its `teams` at the time of the alert. When editing an email channel, omitted `recipients` or `teams` keep their value, and an empty list clears them.
 
 Channel URLs and secrets are encrypted with `TRACESPIDER_SECRET_KEY` and never returned; the API shows a masked target instead. To edit a rule without re-entering a URL, send the channel's `id` alone. `POST .../alert-rules/:ruleId/test` sends a sample alert to every channel and reports each one's result. Error text is escaped so it cannot add mentions or links to chat messages. The older `alertWebhook` and `emailAlerts` project settings keep working alongside rules.
 
@@ -338,7 +338,7 @@ While the instance has no accounts, `/setup` requires the setup code to create t
 
 ### Two-factor authentication
 
-On the **Account security** page, scan the QR code with any TOTP app (Google Authenticator, 1Password, Bitwarden, and others). After that, password sign-in requires a 6-digit code. Setup generates 10 single-use recovery codes, shown only once. The owner can require it for everyone under **Members → Security policy**; members who sign in with a password and have not set it up must do so first. TOTP secrets are stored encrypted with an AES-256-GCM key derived from `TRACESPIDER_SECRET_KEY`.
+On the **Account security** page, scan the QR code with any TOTP app (Google Authenticator, 1Password, Bitwarden, and others). After that, password sign-in requires a 6-digit code. Setup generates 10 single-use recovery codes, shown only once. The owner can require it for everyone under **Members and teams → Security policy**; members who sign in with a password and have not set it up must do so first. TOTP secrets are stored encrypted with an AES-256-GCM key derived from `TRACESPIDER_SECRET_KEY`.
 
 Two-factor authentication applies only to password sign-in. With single sign-on, the identity provider is responsible for multi-factor authentication (turn on MFA there). A passkey already combines two factors: possession of the device and biometrics or the device PIN.
 
@@ -369,6 +369,8 @@ export TRACESPIDER_OIDC_DEFAULT_ROLE=member                   # Role for auto-cr
 # Optional: sync roles from identity provider groups (cannot map to owner)
 export TRACESPIDER_OIDC_ROLE_CLAIM=groups
 export TRACESPIDER_OIDC_ROLE_MAP='tracespider-admins=admin,engineering=member'
+# Optional: sync team memberships from the same claim (group=team-slug; a group may map to several teams)
+export TRACESPIDER_OIDC_TEAM_MAP='checkout-devs=checkout,checkout-devs=web,sre=oncall'
 ```
 
 How accounts are matched at sign-in:
@@ -377,6 +379,7 @@ How accounts are matched at sign-in:
 - On first sign-in, the identity provider's **verified** email is matched against existing accounts and pending invitations. For providers that don't return `email_verified`, such as Microsoft Entra ID, set `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL=true`. Only do this after confirming that regular users cannot change the email field.
 - If there is neither an account nor an invitation, an account is created automatically only when `TRACESPIDER_OIDC_ALLOWED_DOMAINS` is set and the email domain matches (or when `TRACESPIDER_OIDC_AUTO_CREATE=true` is set explicitly).
 - When a role map is configured, the role is synced from groups at every sign-in. The owner role is managed only inside TraceSpider and is never changed by sync. If the identity provider doesn't return the claim, the role is left unchanged.
+- When a team map is configured, every sign-in adds the account to the mapped teams of its groups and removes it from mapped teams of groups it left. Teams that aren't in the map keep members added in TraceSpider, teams must already exist (by slug), and a missing claim leaves memberships unchanged. Changes are recorded in the audit log as `team.synced`.
 - Single sign-on is unavailable until the instance has been set up. The first owner must be created with the setup code.
 
 Set `TRACESPIDER_AUTH_PASSWORD_ENABLED=false` to allow only single sign-on and passkeys. This turns off password sign-in, password reset, and accepting invitations with a password. If the identity provider goes down, set it back to `true` and restart to restore password sign-in.
@@ -397,7 +400,7 @@ export TRACESPIDER_PUBLIC_URL=https://errors.example.com   # Required for links 
 - TLS is required by default (port 587 must support STARTTLS). Set `TRACESPIDER_SMTP_REQUIRE_TLS=false` only for a local or internal relay that doesn't support TLS.
 - Password reset and invitation links are built only from `TRACESPIDER_PUBLIC_URL`, never from the request's Host header, so attackers cannot point reset links at their own domain. Both features are off when it is not set.
 - Password reset links are valid for 1 hour and can be used once, and a new link invalidates the previous one. The endpoint returns the same response whether or not the email exists. A reset signs the user out of all sessions, does not sign them in automatically, and leaves two-factor authentication in effect.
-- The owner can send a test email from **Members → Security policy → Email**.
+- The owner can send a test email from **Members and teams → Security policy → Email**.
 
 **Email alerts**: Under **Setup → Email alerts**, enter recipients (up to 20) and choose triggers (new issue, regression, spike). You can also configure them through the API:
 
@@ -418,7 +421,24 @@ Alert emails are plain text and include the error title, environment, release, e
 | Member (`member`) | View and triage issues, upload source maps, trigger the agent |
 | Viewer (`viewer`) | View projects and issues |
 
-Members join through invitation links. A link is valid for 7 days and can be used once. The token is in the URL fragment, so it never reaches server logs. The system always keeps at least one active owner.
+Members join through invitation links. A link is valid for 7 days and can be used once. The token is in the URL fragment, so it never reaches server logs. An invitation can add the new member to teams. The system always keeps at least one active owner.
+
+### Teams and project access
+
+The instance is the organization; teams group its members. Owners and admins manage them on the **Members and teams** page or through the API:
+
+- Create a team with a name; its slug (such as `checkout`) is derived from the name or set explicitly, and names it in search and OIDC mappings.
+- Add members, and give the team access to projects. A new project can be created for teams with `"teamIds": [...]`.
+- Assign issues to a team, and send email alerts to its active members.
+
+By default everyone sees every project, as before. An owner can set **Project access** to "Members and viewers see only their teams' projects" (`PATCH /api/v1/instance/settings` with `{"projectAccess": "teams"}`). Then:
+
+- Members and viewers see and open only the projects of their teams. Owners and admins still see every project, and projects without a team are visible only to them.
+- API tokens shrink to what their owner can currently see, like scopes do when a role changes, and a token can only be limited to projects its creator can see.
+- Issues can only be assigned to accounts and teams that can open the project.
+- Membership and access changes apply on the next request.
+
+Deleting a team removes the access it gave and unassigns its issues. Team changes are recorded in the audit log.
 
 ### API tokens
 
@@ -500,6 +520,7 @@ Common environment variables:
 | `TRACESPIDER_OIDC_DISPLAY_NAME` / `_SCOPES` | `SSO` / `openid email profile` | Sign-in button label and requested scopes |
 | `TRACESPIDER_OIDC_ALLOWED_DOMAINS` / `_AUTO_CREATE` / `_DEFAULT_ROLE` | None / `true` when domains are set / `viewer` | Automatic sign-up rules |
 | `TRACESPIDER_OIDC_ROLE_CLAIM` / `_ROLE_MAP` | None | Sync roles from groups, e.g. `groups` and `admins=admin,devs=member` |
+| `TRACESPIDER_OIDC_TEAM_MAP` | None | Sync team memberships from the groups claim, e.g. `devs=checkout,sre=oncall`; requires `TRACESPIDER_OIDC_ROLE_CLAIM` |
 | `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | Trust emails without `email_verified` (Entra ID and others) |
 | `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events, session replays, and Release Health sessions; issues are kept |
 | `TRACESPIDER_STATS_RETENTION_DAYS` | `90` | Days to keep hourly event counts, and the affected-user fingerprints of issues not seen in that time; never shorter than `TRACESPIDER_RETENTION_DAYS` |
@@ -524,12 +545,13 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `GET /api/v1/auth/session`, `POST /api/v1/auth/setup|login|mfa|logout`: Setup, sign-in, two-factor verification, and sign-out.
 - `POST /api/v1/auth/password`, `GET /api/v1/auth/2fa`, `POST /api/v1/auth/2fa/setup|enable|disable|recovery-codes`: Your own account security settings (session only).
 - `GET/POST /api/v1/tokens`, `DELETE /api/v1/tokens/:id`: API tokens (session only).
-- `GET /api/v1/users`, `PATCH /api/v1/users/:id`, `GET/POST /api/v1/invites`, `DELETE /api/v1/invites/:id`, `GET /api/v1/audit-logs`: Member management and audit log (`member:manage`, session only).
+- `GET /api/v1/users`, `PATCH /api/v1/users/:id`, `GET/POST /api/v1/invites` (`teamIds` adds the new member to teams), `DELETE /api/v1/invites/:id`, `GET /api/v1/audit-logs`: Member management and audit log (`member:manage`, session only).
+- `GET /api/v1/teams` (`project:read`; each team's members and the projects you can see), `POST /api/v1/teams`, `PATCH/DELETE /api/v1/teams/:teamId`, `PUT/DELETE /api/v1/teams/:teamId/members/:userId`, `PUT/DELETE /api/v1/teams/:teamId/projects/:projectId`: Teams (`member:manage`, session only for changes). See [Teams and project access](#teams-and-project-access).
 - `POST /api/v1/auth/invite/lookup|accept`: Look up and accept invitations.
 - `POST /api/v1/auth/password-reset`, `POST /api/v1/auth/password-reset/confirm`: Password reset by email.
 - `GET /api/v1/auth/oidc/start`, `GET /api/v1/auth/oidc/callback`: OIDC single sign-on.
 - `POST /api/v1/auth/passkey/options|verify`: Passkey sign-in. `GET/POST /api/v1/auth/passkeys`, `POST /api/v1/auth/passkeys/options`, `DELETE /api/v1/auth/passkeys/:id`: Manage your own passkeys (session only).
-- `GET/PATCH /api/v1/instance/settings`, `POST /api/v1/instance/email/test`: Instance security policy, email status, and test email (owner).
+- `GET/PATCH /api/v1/instance/settings`, `POST /api/v1/instance/email/test`: Instance security policy (`require2fa`, `projectAccess`), email status, and test email (owner).
 - `POST /api/v1/:projectId/events`: A single event or `{events:[...]}` (up to 100), with the `X-TraceSpider-Key` header or `?public_key=`. The body may be `application/json` or JSON sent as `text/plain` (what `navigator.sendBeacon` uses), compressed with gzip, br, or deflate. All events of a request are written in one batch. If they cannot be stored, the response is `503` with `Retry-After`, and SDKs retry.
 - `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, authenticated with `X-Sentry-Auth` or the `?sentry_key=` query parameter that Sentry browser SDKs use; gzip, br, and deflate supported. Event and session items are ingested; attachments, transactions, replays, and client reports are skipped. See [Sentry SDKs](#sentry-sdks).
 - `POST /api/:projectId/store/`: A single Sentry event as JSON, for older Sentry SDKs, with the same authentication.
@@ -539,13 +561,13 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 
 Ingest endpoints accept the project ID or its numeric `ingest_id` as `:projectId`, and allow cross-origin requests; other endpoints don't.
 - `POST /api/mcp`: MCP Streamable HTTP JSON-RPC.
-- `GET/POST /api/v1/projects`, `PATCH /api/v1/projects/:id`: Project management.
+- `GET/POST /api/v1/projects`, `PATCH /api/v1/projects/:id`: Project management. `GET` lists the projects you can see; `POST` takes an optional `teamIds`.
 - `GET /api/v1/projects/:id/stats`: Summary metrics.
 - `GET /api/v1/projects/:id/issues?status=unresolved&query=foo&sort=events`: Issue search; see [Issue search](#issue-search). An invalid search answers `400` with `code: "invalid_search"`.
 - `GET/PATCH /api/v1/projects/:id/issues/:issueId`: Issue details with its 20 latest stored events; change `status`, `resolveIn`, `ignoreUntil`, and `assignee` (see [Issue workflow](#issue-workflow)).
 - `GET .../issues/:issueId/events?before=<ISO time>&limit=20`: Older stored events, newest first.
 - `GET /api/v1/projects/:id/replays/:replayId`: A session replay and all its recorded events (`issue:read`). An event's replay ID is in `contexts.replay.replay_id`.
-- `GET /api/v1/assignees`: Active accounts that issues can be assigned to (`issue:read`).
+- `GET /api/v1/assignees?projectId=<id>`: Active accounts and teams that issues can be assigned to; with `projectId`, only those that can open that project (`issue:read`).
 - `GET .../issues/:issueId/tags`: The 10 most common values of each tag, with each tag's total and number of distinct values.
 - `GET .../issues/:issueId/stats?hours=168`: The issue's events per hour (up to 90 days).
 - `GET .../issues/:issueId/events/:eventId/ai`: AI Markdown; `?format=json` returns the structured event.

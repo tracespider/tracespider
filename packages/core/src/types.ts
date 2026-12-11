@@ -142,6 +142,8 @@ export interface Issue {
   environment?: string;
   /** User ID of the account the issue is assigned to. */
   assignee_id?: string;
+  /** ID of the team the issue is assigned to. An issue is assigned to an account or a team, not both. */
+  assignee_team_id?: string;
   /**
    * Set while the issue is resolved in a release. Events from `release` or newer reopen it (`release` mode), or only
    * events from releases newer than `release` (`next_release` mode, where `release` is the latest release at the
