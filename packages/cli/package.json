@@ -1,6 +1,6 @@
 {
   "name": "@tracespider/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TraceSpider command line tool and Vite, Rollup, webpack, and esbuild plugins for source map debug IDs and uploads",
   "type": "module",
   "types": "./dist/index.d.ts",
@@ -69,7 +69,7 @@
   "license": "MIT",
   "devDependencies": {
     "@jridgewell/trace-mapping": "^0.3.31",
-    "@tracespider/core": "0.1.0",
+    "@tracespider/core": "0.2.0",
     "esbuild": "^0.28.2",
     "rollup": "^4.70.2",
     "vite": "^8.4.2",

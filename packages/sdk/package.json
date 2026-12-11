@@ -1,6 +1,6 @@
 {
   "name": "@tracespider/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight browser and Node.js SDK for TraceSpider error monitoring",
   "type": "module",
   "types": "./dist/browser.d.ts",
@@ -41,7 +41,7 @@
     "url": "https://github.com/tracespider/tracespider/issues"
   },
   "dependencies": {
-    "@tracespider/core": "0.1.0"
+    "@tracespider/core": "0.2.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

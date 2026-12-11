@@ -1,6 +1,6 @@
 {
   "name": "@tracespider/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared event protocol, sanitization, grouping and AI context utilities for TraceSpider",
   "type": "module",
   "types": "./dist/index.d.ts",

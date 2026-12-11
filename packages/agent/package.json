@@ -4,6 +4,6 @@
   "private": true,
   "type": "module",
   "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
-  "dependencies": { "@tracespider/core": "0.1.0" },
+  "dependencies": { "@tracespider/core": "0.2.0" },
   "scripts": { "build": "tsc -p tsconfig.json" }
 }
