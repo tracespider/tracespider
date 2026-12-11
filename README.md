@@ -10,7 +10,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Production debugging**: Source map resolution by path or Debug ID, a CLI and Vite/Rollup/webpack/esbuild plugins that add debug IDs and upload maps, LRU cache, 5 lines of source before and after each frame, signed webhooks, and Release Health crash-free session rate.
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
-- **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
+- **Agent autofix**: Fix jobs on the server or in your repository's GitHub Actions, a root-cause analysis with every job (or on its own), the release and commits where the error started, earlier fix attempts in the prompt, merged fix PRs that resolve the issue in the next release, untrusted log boundaries, isolated worktrees, a verification command, idempotent jobs, timeout recovery, an hourly quota, and draft PRs by default.
 - **Session replay**: Optional, error-only recording of the minute around each error, with masked text and form values by default, a player on the issue page, and the user's actions in the AI reproduction log.
 - **Integrations**: Native SDK, [Sentry SDKs](#sentry-sdks) (errors and sessions, by changing only the DSN), OTLP/JSON Logs, and an MCP server for triage and fix actions.
 - **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
@@ -245,6 +245,17 @@ Channel URLs and secrets are encrypted with `TRACESPIDER_SECRET_KEY` and never r
 
 ## AI agent → draft PR
 
+Every agent job gets the AI reproduction log as its prompt and is asked to find the root cause before changing code. Besides the events, the log names the release where the issue was first seen, its commit and the release before it (from the `commit` field of events), a `git log` command for the changes in between that touched the failing files, and earlier fix attempts with their outcome. The agent writes a root-cause analysis to the file named by `TRACESPIDER_ANALYSIS_FILE`; it appears on the issue page and in the PR description.
+
+Jobs run in one of two places, chosen per project with `agent.runner`:
+
+- `local` (default): the server runs your agent command in a temporary worktree of a local clone.
+- `github`: the server starts a GitHub Actions workflow in your repository, which runs the agent and opens the PR. The server needs no clone, `gh`, or agent CLI.
+
+`agent.mode` is `draft` (default, a draft PR), `pr` (a ready PR), `branch` (a branch without a PR; the example workflow opens a draft PR instead), or `analysis` (only the root-cause analysis, without changing code).
+
+### Run fixes on the server
+
 1. Prepare a local clone of the target GitHub repository, install and sign in to `gh`, and make sure your coding agent CLI supports non-interactive runs.
 2. Configure the server and restart it:
 
@@ -255,14 +266,14 @@ export TRACESPIDER_AGENT_BASE_BRANCH=main
 # acceptEdits lets the non-interactive agent edit files in the worktree.
 export TRACESPIDER_AGENT_COMMAND='claude -p --permission-mode acceptEdits "$(cat "$TRACESPIDER_PROMPT_FILE")"'
 export TRACESPIDER_VERIFY_COMMAND='npm test'
-export TRACESPIDER_AGENT_MODE=draft       # draft (default) / pr / branch
+export TRACESPIDER_AGENT_MODE=draft       # draft (default) / pr / branch / analysis
 export TRACESPIDER_AGENT_TIMEOUT_MS=600000
 npm start
 ```
 
-3. On an issue's detail page, click **Agent fix PR**, or copy the **AI reproduction log** into any agent. For multi-project deployments, set `TRACESPIDER_AGENT_ENABLED=true` and configure a separate repository, verification command, and storm-protection quota for each project.
+3. On an issue's detail page, click **Run agent**, or copy the **AI reproduction log** into any agent. For multi-project deployments, set `TRACESPIDER_AGENT_ENABLED=true` and configure a separate repository, verification command, and storm-protection quota for each project.
 
-Configuring the agent command requires the `agent:configure` permission, which only the owner role can grant (the agent command runs on the server):
+Configuring the agent requires the `agent:configure` permission, which only the owner role can grant (the agent command runs on the server):
 
 ```bash
 curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
@@ -270,7 +281,27 @@ curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
   -d '{"settings":{"autoAgent":true,"agent":{"targetRepo":"/repos/checkout-web","command":"claude -p --permission-mode acceptEdits \"$(cat \"$TRACESPIDER_PROMPT_FILE\")\"","baseBranch":"main","verifyCommand":"npm test","mode":"draft","passEnv":["ANTHROPIC_API_KEY"],"minEvents":3,"maxPerHour":5}}}'
 ```
 
-The agent command is a trusted local command granted by an administrator, and it runs only in a newly created worktree. The child process does not inherit the database URL or API tokens. It receives only basic variables such as `PATH` and `HOME`, plus agent keys explicitly allowed through `passEnv`. Error logs are wrapped in random boundary markers and labeled as untrusted data. Pushing and opening PRs are external writes, so use a least-privilege account and review your branch protection. `branch` mode only creates a local branch. Without a verification command, the PR is clearly marked as unverified. `examples/github-autofix.yml` is a reference template for running the fix in your application repository's own CI instead of on the TraceSpider server. It starts on a `repository_dispatch` event, which TraceSpider does not send yet; trigger it from your own automation (the file shows a `gh api` example).
+The agent command is a trusted local command granted by an administrator, and it runs only in a newly created worktree (a detached checkout in `analysis` mode). The child process does not inherit the database URL or API tokens. It receives only basic variables such as `PATH` and `HOME`, plus agent keys explicitly allowed through `passEnv`. Error logs are wrapped in random boundary markers and labeled as untrusted data. Pushing and opening PRs are external writes, so use a least-privilege account and review your branch protection. `branch` mode only creates a local branch. Without a verification command, the PR is clearly marked as unverified.
+
+### Run fixes in GitHub Actions
+
+1. Copy [`examples/github-autofix.yml`](examples/github-autofix.yml) to `.github/workflows/` of the application repository. In the repository settings, add the variable `TRACESPIDER_URL` (the public URL of TraceSpider) and the secret `ANTHROPIC_API_KEY`, or replace the agent step with your own. Adjust the `Verify` step to your test command.
+2. Create a fine-grained GitHub token for that repository only, with **Contents: Read and write** (needed to send `repository_dispatch` events) and **Pull requests: Read**. For GitHub Enterprise Server, also set `apiUrl`.
+3. Set `TRACESPIDER_PUBLIC_URL` on the server to an address that GitHub-hosted (or your self-hosted) runners can reach, and configure the project:
+
+```bash
+curl -X PATCH "$TRACESPIDER_URL/api/v1/projects/$PROJECT_ID" \
+  -H "Authorization: Bearer $TRACESPIDER_TOKEN" -H 'content-type: application/json' \
+  -d '{"settings":{"autoAgent":true,"agent":{"runner":"github","mode":"draft","baseBranch":"main","minEvents":3,"maxPerHour":5,"github":{"repository":"acme/checkout-web","token":"github_pat_..."}}}}'
+```
+
+For each job, TraceSpider sends a `repository_dispatch` event of type `tracespider-autofix` (change it with `github.eventType`) whose payload carries the job ID and a one-time job token. The workflow uses that token to read the prompt from `GET /api/v1/agent-runs/:runId` and to report the PR, the analysis, and its run link to `POST /api/v1/agent-runs/:runId/result`. The token works only for that job, stops working once the result is in, and expires with the job after 3 hours; jobs without a result by then fail. The workflow only talks to the `TRACESPIDER_URL` variable, whatever the payload says, masks the token in logs, and keeps it out of the agent's environment. Reported PR and run links must belong to the configured repository.
+
+The GitHub token is write-only: it is encrypted with `TRACESPIDER_SECRET_KEY` before it is stored, and the API returns `tokenSet: true` instead. Updates without a token keep the stored one, unless they change the repository or `apiUrl`, so a token is never sent to a host it wasn't entered for. Use a private repository: workflow logs show the agent's output, which is based on your users' telemetry.
+
+### From PR to resolved issue
+
+When a project has `agent.github` with a token (with either runner), TraceSpider checks its open fix PRs every 5 minutes. A merged fix resolves the issue in the next release, so events from the release that still has the bug don't reopen it, while the same error in a later release reopens it as a regression; the audit log records the change with the PR. Set `agent.resolveOnMerge` to `false` to only track PRs. While a fix PR is open, the issue doesn't get another job. A closed PR, or a merged fix whose error came back, allows a new attempt, and the next prompt lists what was tried and how it ended.
 
 ## MCP
 
@@ -457,7 +488,7 @@ Common environment variables:
 |---|---|---|
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP listener |
 | `TRACESPIDER_DATABASE_URL` | `.tracespider/tracespider.db` | SQLite file or Postgres URL |
-| `TRACESPIDER_PUBLIC_URL` | Request origin | Public URL used for the DSNs, invitation links, CSRF checks, and secure cookies; required behind a reverse proxy |
+| `TRACESPIDER_PUBLIC_URL` | Request origin | Public URL used for the DSNs, invitation links, CSRF checks, and secure cookies; required behind a reverse proxy and for the GitHub Actions agent runner |
 | `TRACESPIDER_SECRET_KEY` | SQLite: auto-generated `secret.key` | Encrypts two-factor secrets and derives the setup code; at least 32 characters. Required for Postgres in production, and must be the same on every instance |
 | `TRACESPIDER_SECRET_KEY_FILE` | `secret.key` in the database directory | Location of the key file when `TRACESPIDER_SECRET_KEY` is not set |
 | `TRACESPIDER_TRUST_PROXY` | Off | Trust forwarded IP/protocol headers: `true`, a hop count, or a list of proxy IPs/CIDRs |
@@ -521,6 +552,7 @@ Ingest endpoints accept the project ID or its numeric `ingest_id` as `:projectId
 - `PUT /api/v1/artifacts/:projectId/:release/:name`: Upload a source map; the name may include nested paths.
 - `GET/POST /api/v1/projects/:id/alert-rules`, `PATCH/DELETE .../alert-rules/:ruleId`, `POST .../alert-rules/:ruleId/test`: Alert rules; see [Alert rules](#alert-rules).
 - `POST .../issues/:issueId/agent-runs`, `GET .../agent-runs`: Agent jobs.
+- `GET /api/v1/agent-runs/:runId`, `POST /api/v1/agent-runs/:runId/result`: For GitHub Actions workflows: read a job's prompt and report its result, with `Authorization: Bearer tsr_...` (the job token from the dispatch payload). The result is `{status, pr_url, branch, analysis, output, error, external_url}`, where `status` is `running` (only links the workflow run), `succeeded`, or `failed`.
 - `GET /api/health`: Liveness plus database and agent status.
 
 Webhook JSON requests carry `X-TraceSpider-Timestamp` and `X-TraceSpider-Signature: sha256=...`. The signed content is `timestamp.body`, and the key is the project's `alertWebhook.secret` or the alert rule channel's `secret`. The body has `type` (`issue.new`, `issue.regression`, `issue.spike`, or `issue.frequency`), `project`, `issue`, and `event`; alert rule webhooks add `rule`, `link` (when `TRACESPIDER_PUBLIC_URL` is set), and, for frequency alerts, `frequency` with the `count` in the window. The secret is encrypted with `TRACESPIDER_SECRET_KEY` before it is stored, and the API never returns it. Plaintext secrets left by earlier versions are encrypted automatically on startup. If the key file is lost or replaced, TraceSpider cannot decrypt the secret and stops sending that project's webhooks instead of sending unsigned alerts. Set `alertWebhook.secret` again to resume.

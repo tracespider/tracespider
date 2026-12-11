@@ -28,11 +28,13 @@ async function startServer(): Promise<void> {
   const worker = agentEnabled ? new AgentWorker(app.store, {
     command: agentCommand, targetRepo, baseBranch: process.env.TRACESPIDER_AGENT_BASE_BRANCH,
     verifyCommand: process.env.TRACESPIDER_VERIFY_COMMAND,
-    mode: (process.env.TRACESPIDER_AGENT_MODE as 'draft' | 'pr' | 'branch' | undefined) ?? 'draft',
+    mode: (process.env.TRACESPIDER_AGENT_MODE as 'draft' | 'pr' | 'branch' | 'analysis' | undefined) ?? 'draft',
     timeoutMs: Number(process.env.TRACESPIDER_AGENT_TIMEOUT_MS ?? 600_000),
     passEnv: process.env.TRACESPIDER_AGENT_PASS_ENV?.split(',').map((name) => name.trim()).filter(Boolean),
   }, (message) => app.log.info(message)) : undefined;
   worker?.start();
+  // Projects with the github runner dispatch fix jobs to GitHub Actions; this also follows fix pull requests.
+  app.github.start();
   const retentionDays = Number(process.env.TRACESPIDER_RETENTION_DAYS ?? 30);
   const statsRetentionDays = Math.max(retentionDays, Number(process.env.TRACESPIDER_STATS_RETENTION_DAYS ?? 90));
   const daysAgo = (days: number) => new Date(Date.now() - days * 86400_000).toISOString();

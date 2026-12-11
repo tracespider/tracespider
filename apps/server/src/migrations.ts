@@ -157,6 +157,22 @@ const migrations: Migration[] = [
       'CREATE INDEX IF NOT EXISTS replay_segments_created ON replay_segments(created_at)',
     ],
   },
+  {
+    id: 11,
+    name: 'agent_runners_and_pull_requests',
+    statements: [
+      "ALTER TABLE agent_runs ADD COLUMN runner TEXT NOT NULL DEFAULT 'local'",
+      'ALTER TABLE agent_runs ADD COLUMN analysis TEXT',
+      'ALTER TABLE agent_runs ADD COLUMN external_url TEXT',
+      // Only a SHA-256 hash of the per-run token that a CI workflow uses to read context and report back.
+      'ALTER TABLE agent_runs ADD COLUMN callback_token_hash TEXT',
+      'ALTER TABLE agent_runs ADD COLUMN pr_state TEXT',
+      'ALTER TABLE agent_runs ADD COLUMN pr_merged_at TEXT',
+      'ALTER TABLE agent_runs ADD COLUMN pr_checked_at TEXT',
+      'CREATE INDEX IF NOT EXISTS agent_runner_status ON agent_runs(runner,status,created_at)',
+      'ALTER TABLE releases ADD COLUMN commit_sha TEXT',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

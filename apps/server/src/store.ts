@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, summarizeReplay, uuidV7, type AgentRun, type AiReplayContext, type Issue, type IssueFilters, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, summarizeReplay, uuidV7, type AgentRun, type AiContextExtras, type AiFixAttempt, type AiIntroducedContext, type AiReplayContext, type Issue, type IssueFilters, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import type { AlertChannel, AlertRule, AlertRuleConfig } from './alert-rules.js';
 import { migrate } from './migrations.js';
 import { likePattern, parseIssueQuery } from './search.js';
@@ -30,9 +30,12 @@ export interface IngestResult {
 interface ProjectCacheEntry { value: Project | null; expires: number }
 export interface SecretCodec { encrypt(value: string): string; decrypt(value: string): string }
 type StoredWebhook = NonNullable<Project['settings']['alertWebhook']> & { secretEncrypted?: string };
+type StoredGitHub = NonNullable<NonNullable<Project['settings']['agent']>['github']> & { tokenEncrypted?: string };
 
 export class Store {
   private projectCache = new Map<string, ProjectCacheEntry>();
+  /** Releases whose commit is stored. */
+  private releaseCommits = new Set<string>();
   private codec?: SecretCodec;
   private pruning?: Promise<PruneResult>;
   private ruleCache = new Map<string, { value: AlertRule[]; expires: number }>();
@@ -44,16 +47,16 @@ export class Store {
   eventsPerIssueHour = 100;
   constructor(readonly db: DbAdapter) {}
 
-  /** Encrypts project secrets (alert webhook signing secrets) before they are written to the database. */
+  /** Encrypts project secrets (alert webhook signing secrets, GitHub tokens) before they are written to the database. */
   useSecretCodec(codec: SecretCodec) { this.codec = codec; this.projectCache.clear(); }
 
-  /** Re-writes plaintext webhook secrets left by older versions; returns how many projects changed. */
+  /** Re-writes plaintext secrets left by older versions; returns how many projects changed. */
   async encryptStoredSecrets(): Promise<number> {
     if (!this.codec) return 0;
     let changed = 0;
     for (const row of await this.db.query<Record<string, unknown>>('SELECT id,settings_json FROM projects')) {
       const settings = JSON.parse(text(row.settings_json)) as Project['settings'];
-      if (!settings.alertWebhook?.secret) continue;
+      if (!settings.alertWebhook?.secret && !settings.agent?.github?.token) continue;
       await this.db.query('UPDATE projects SET settings_json=? WHERE id=?', [this.encodeSettings(settings), text(row.id)]);
       changed++;
     }
@@ -62,18 +65,33 @@ export class Store {
   }
 
   private encodeSettings(settings: Project['settings']): string {
+    if (!this.codec) return JSON.stringify(settings);
+    const stored: Record<string, unknown> = { ...settings };
     const hook = settings.alertWebhook as StoredWebhook | undefined;
-    if (!this.codec || !hook?.secret) return JSON.stringify(settings);
-    const { secret, secretEncrypted: _previous, ...rest } = hook;
-    return JSON.stringify({ ...settings, alertWebhook: { ...rest, secretEncrypted: this.codec.encrypt(secret) } });
+    if (hook?.secret) {
+      const { secret, secretEncrypted: _previous, ...rest } = hook;
+      stored.alertWebhook = { ...rest, secretEncrypted: this.codec.encrypt(secret) };
+    }
+    const github = settings.agent?.github as StoredGitHub | undefined;
+    if (github?.token) {
+      const { token, tokenEncrypted: _previous, ...rest } = github;
+      stored.agent = { ...settings.agent, github: { ...rest, tokenEncrypted: this.codec.encrypt(token) } };
+    }
+    return JSON.stringify(stored);
   }
 
   private projectFrom(row: Record<string, unknown>): Project {
     const project = projectFrom(row);
+    if (!this.codec) return project;
     const hook = project.settings.alertWebhook as StoredWebhook | undefined;
-    if (hook?.secretEncrypted && this.codec) {
+    if (hook?.secretEncrypted) {
       // On a key mismatch the encrypted value stays in place, and alert delivery refuses to send unsigned webhooks.
       try { const { secretEncrypted, ...rest } = hook; project.settings.alertWebhook = { ...rest, secret: this.codec.decrypt(secretEncrypted) }; } catch { /* keep secretEncrypted */ }
+    }
+    const github = project.settings.agent?.github as StoredGitHub | undefined;
+    if (github?.tokenEncrypted) {
+      // On a key mismatch the token is missing, and GitHub jobs fail with a message asking for a new token.
+      try { const { tokenEncrypted, ...rest } = github; project.settings.agent = { ...project.settings.agent, github: { ...rest, token: this.codec.decrypt(tokenEncrypted) } }; } catch { /* keep tokenEncrypted */ }
     }
     return project;
   }
@@ -200,16 +218,30 @@ export class Store {
       }
       await this.createIssues(projectId, groups.filter((group) => !group.previous), forUpdate);
 
-      const releases = new Map<string, string>();
+      const releases = new Map<string, { seen: string; commit: string | null }>();
       for (const group of groups) {
         for (const { event } of group.items) {
           if (!event.release) continue;
-          const seen = releases.get(event.release);
-          if (!seen || event.timestamp < seen) releases.set(event.release, event.timestamp);
+          const release = releases.get(event.release);
+          const commit = typeof event.commit === 'string' && event.commit ? event.commit.slice(0, 64) : null;
+          if (!release) releases.set(event.release, { seen: event.timestamp, commit });
+          else {
+            if (event.timestamp < release.seen) release.seen = event.timestamp;
+            release.commit ??= commit;
+          }
         }
       }
-      for (const chunk of chunks([...releases].sort(([a], [b]) => compare(a, b)), 300)) {
-        await this.db.query(`INSERT INTO releases (project_id,name,first_seen) VALUES ${rowMarks(chunk.length, 3)} ON CONFLICT(project_id,name) DO NOTHING`, chunk.flatMap(([name, seen]) => [projectId, name, seen]));
+      const sortedReleases = [...releases].sort(([a], [b]) => compare(a, b));
+      for (const chunk of chunks(sortedReleases, 300)) {
+        await this.db.query(`INSERT INTO releases (project_id,name,first_seen,commit_sha) VALUES ${rowMarks(chunk.length, 4)} ON CONFLICT(project_id,name) DO NOTHING`, chunk.flatMap(([name, release]) => [projectId, name, release.seen, release.commit]));
+      }
+      // Releases first seen without a commit get one later. Known commits are cached so busy releases aren't updated per batch.
+      for (const [name, release] of sortedReleases) {
+        const key = `${projectId}\u0000${name}`;
+        if (!release.commit || this.releaseCommits.has(key)) continue;
+        await this.db.query('UPDATE releases SET commit_sha=? WHERE project_id=? AND name=? AND commit_sha IS NULL', [release.commit, projectId, name]);
+        if (this.releaseCommits.size >= 10_000) this.releaseCommits.clear();
+        this.releaseCommits.add(key);
       }
 
       const byIssue = new Map(groups.map((group) => [group.issueId, group]));
@@ -615,29 +647,94 @@ export class Store {
     return rows[0]?.content ?? null;
   }
 
+  /**
+   * Queues a fix job, or returns the issue's job that is still queued or running, or whose pull request is still open.
+   * A merged fix for an issue that came back, or a closed pull request, allows a new attempt.
+   */
   async createAgentRun(project: Project, issue: Issue, eventId: string, trigger: AgentRun['trigger']): Promise<AgentRun> {
-    const active = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE issue_id=? AND (status IN ('queued','running') OR (status='succeeded' AND pr_url IS NOT NULL)) ORDER BY created_at DESC LIMIT 1`, [issue.id]);
+    const active = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE issue_id=? AND (status IN ('queued','running')
+      OR (status='succeeded' AND pr_url IS NOT NULL AND (pr_state IS NULL OR pr_state='open'))) ORDER BY created_at DESC LIMIT 1`, [issue.id]);
     if (active[0]) return agentFrom(active[0]);
-    const run: AgentRun = { id: uuidV7(), project_id: project.id, issue_id: issue.id, event_id: eventId, status: 'queued', trigger, created_at: new Date().toISOString() };
-    await this.db.query('INSERT INTO agent_runs (id,project_id,issue_id,event_id,status,trigger,created_at) VALUES (?,?,?,?,?,?,?)', [run.id, project.id, issue.id, eventId, run.status, trigger, run.created_at]);
+    const runner = project.settings.agent?.runner === 'github' ? 'github' : 'local';
+    const run: AgentRun = { id: uuidV7(), project_id: project.id, issue_id: issue.id, event_id: eventId, status: 'queued', trigger, runner, created_at: new Date().toISOString() };
+    await this.db.query('INSERT INTO agent_runs (id,project_id,issue_id,event_id,status,trigger,runner,created_at) VALUES (?,?,?,?,?,?,?,?)', [run.id, project.id, issue.id, eventId, run.status, trigger, runner, run.created_at]);
     return run;
   }
 
-  async claimAgentRun(): Promise<AgentRun | null> {
+  /** Claims the oldest queued job for a runner. Instances that share Postgres never claim the same job. */
+  async claimAgentRun(runner: NonNullable<AgentRun['runner']> = 'local'): Promise<AgentRun | null> {
     return this.db.transaction(async () => {
       if (this.db.kind === 'postgres') {
-        const rows = await this.db.query<Record<string, unknown>>(`UPDATE agent_runs SET status='running',started_at=? WHERE id=(SELECT id FROM agent_runs WHERE status='queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [new Date().toISOString()]);
+        const rows = await this.db.query<Record<string, unknown>>(`UPDATE agent_runs SET status='running',started_at=? WHERE id=(SELECT id FROM agent_runs WHERE runner=? AND status='queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [new Date().toISOString(), runner]);
         return rows[0] ? agentFrom(rows[0]) : null;
       }
-      const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE status='queued' ORDER BY created_at LIMIT 1`);
+      const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE runner=? AND status='queued' ORDER BY created_at LIMIT 1`, [runner]);
       if (!rows[0]) return null;
       const updated = await this.db.query(`UPDATE agent_runs SET status='running',started_at=? WHERE id=? AND status='queued' RETURNING *`, [new Date().toISOString(), text(rows[0].id)]);
       return updated[0] ? agentFrom(updated[0]) : null;
     });
   }
 
-  async finishAgentRun(id: string, result: Pick<AgentRun, 'status' | 'branch' | 'pr_url' | 'error' | 'output'>): Promise<void> {
-    await this.db.query('UPDATE agent_runs SET status=?,finished_at=?,branch=?,pr_url=?,error=?,output=? WHERE id=?', [result.status, new Date().toISOString(), result.branch ?? null, result.pr_url ?? null, result.error ?? null, result.output ?? null, id]);
+  async finishAgentRun(id: string, result: AgentRunResult): Promise<void> {
+    await this.db.query('UPDATE agent_runs SET status=?,finished_at=?,branch=?,pr_url=?,pr_state=?,error=?,output=?,analysis=?,external_url=COALESCE(?,external_url),callback_token_hash=NULL WHERE id=?',
+      [result.status, new Date().toISOString(), result.branch ?? null, result.pr_url ?? null, result.pr_url ? 'open' : null, result.error ?? null, result.output ?? null, result.analysis ?? null, result.external_url ?? null, id]);
+  }
+
+  /** Gives a running job the hash of the token its CI workflow uses. */
+  async setAgentRunToken(id: string, tokenHash: string): Promise<void> {
+    await this.db.query(`UPDATE agent_runs SET callback_token_hash=? WHERE id=? AND status='running'`, [tokenHash, id]);
+  }
+
+  /** The running job that the token belongs to. */
+  async agentRunForToken(id: string, tokenHash: string): Promise<AgentRun | null> {
+    const rows = await this.db.query<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE id=? AND callback_token_hash=? AND status='running'`, [id, tokenHash]);
+    return rows[0] ? agentFrom(rows[0]) : null;
+  }
+
+  async setAgentRunLink(id: string, tokenHash: string, externalUrl: string): Promise<void> {
+    await this.db.query(`UPDATE agent_runs SET external_url=? WHERE id=? AND callback_token_hash=? AND status='running'`, [externalUrl, id, tokenHash]);
+  }
+
+  /** Records a CI workflow's result. The token stops working, so a result is recorded once. */
+  async completeAgentRunWithToken(id: string, tokenHash: string, result: AgentRunResult): Promise<AgentRun | null> {
+    const rows = await this.db.query<Record<string, unknown>>(`UPDATE agent_runs SET status=?,finished_at=?,branch=?,pr_url=?,pr_state=?,error=?,output=?,analysis=?,external_url=COALESCE(?,external_url),callback_token_hash=NULL
+      WHERE id=? AND callback_token_hash=? AND status='running' RETURNING *`,
+    [result.status, new Date().toISOString(), result.branch ?? null, result.pr_url ?? null, result.pr_url ? 'open' : null, result.error ?? null, result.output ?? null, result.analysis ?? null, result.external_url ?? null, id, tokenHash]);
+    return rows[0] ? agentFrom(rows[0]) : null;
+  }
+
+  /** Claims fix pull requests that are open or unknown and weren't checked since `before`. */
+  async claimPullRequestChecks(before: string, limit = 20): Promise<AgentRun[]> {
+    const lock = this.db.kind === 'postgres' ? ' FOR UPDATE SKIP LOCKED' : '';
+    return this.db.transaction(async () => {
+      const rows = await this.db.query<Record<string, unknown>>(`UPDATE agent_runs SET pr_checked_at=? WHERE id IN (SELECT id FROM agent_runs WHERE status='succeeded' AND pr_url IS NOT NULL
+        AND (pr_state IS NULL OR pr_state='open') AND (pr_checked_at IS NULL OR pr_checked_at<?) ORDER BY pr_checked_at LIMIT ?${lock}) RETURNING *`, [new Date().toISOString(), before, limit]);
+      return rows.map(agentFrom);
+    });
+  }
+
+  async setPullRequestState(id: string, state: NonNullable<AgentRun['pr_state']>, mergedAt?: string): Promise<void> {
+    await this.db.query('UPDATE agent_runs SET pr_state=?,pr_merged_at=? WHERE id=?', [state, mergedAt ?? null, id]);
+  }
+
+  /** Evidence for the AI reproduction log beyond the events: the replay, where the issue started, and earlier fixes. */
+  async aiContextExtras(projectId: string, issue: Issue, event: StoredEvent): Promise<AiContextExtras> {
+    const [replay, introduced, runs] = await Promise.all([this.getReplayContext(projectId, event), this.introducedContext(projectId, issue), this.listAgentRuns(projectId, issue.id)]);
+    const attempts: AiFixAttempt[] = runs.filter((run) => run.status === 'succeeded' || run.status === 'failed').map((run) => ({
+      created_at: run.created_at, status: run.status, pr_url: run.pr_url, pr_state: run.pr_state, pr_merged_at: run.pr_merged_at, analysis: run.analysis, error: run.error,
+    }));
+    return { ...(replay ? { replay } : {}), ...(introduced ? { introduced } : {}), ...(attempts.length ? { attempts } : {}) };
+  }
+
+  private async introducedContext(projectId: string, issue: Issue): Promise<AiIntroducedContext | undefined> {
+    if (!issue.first_release) return undefined;
+    const [first] = await this.db.query<{ first_seen: string; commit_sha: string | null }>('SELECT first_seen,commit_sha FROM releases WHERE project_id=? AND name=?', [projectId, issue.first_release]);
+    if (!first) return { release: issue.first_release };
+    const [previous] = await this.db.query<{ name: string; commit_sha: string | null }>('SELECT name,commit_sha FROM releases WHERE project_id=? AND first_seen<? ORDER BY first_seen DESC LIMIT 1', [projectId, text(first.first_seen)]);
+    return {
+      release: issue.first_release, ...(first.commit_sha ? { commit: text(first.commit_sha) } : {}),
+      ...(previous ? { previous_release: text(previous.name), ...(previous.commit_sha ? { previous_commit: text(previous.commit_sha) } : {}) } : {}),
+    };
   }
 
   async listAgentRuns(projectId: string, issueId?: string): Promise<AgentRun[]> {
@@ -652,8 +749,10 @@ export class Store {
     return Number(rows[0]?.count ?? 0);
   }
 
-  async recoverStaleAgentRuns(before: string): Promise<void> {
-    await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error='Worker stopped or timed out before completion.' WHERE status='running' AND started_at<?`, [new Date().toISOString(), before]);
+  /** Fails jobs of one runner that started before `before` and never finished. */
+  async recoverStaleAgentRuns(before: string, runner: NonNullable<AgentRun['runner']> = 'local'): Promise<void> {
+    const error = runner === 'github' ? 'The GitHub Actions workflow did not report a result in time.' : 'Worker stopped or timed out before completion.';
+    await this.db.query(`UPDATE agent_runs SET status='failed',finished_at=?,error=?,callback_token_hash=NULL WHERE runner=? AND status='running' AND started_at<?`, [new Date().toISOString(), error, runner, before]);
   }
 
   async listAlertRules(projectId: string): Promise<AlertRule[]> {
@@ -855,6 +954,7 @@ function collectTags(counts: Map<string, TagCount>, issueId: string, events: Tra
   }
 }
 
+export type AgentRunResult = Pick<AgentRun, 'status' | 'branch' | 'pr_url' | 'error' | 'output' | 'analysis' | 'external_url'>;
 export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number; issueTags: number; replays: number }
 export interface ReplayInfo { id: string; started_at: string; ended_at: string; url: string | null; segments: number; bytes: number }
 /** Per replay: at most this many segments and uncompressed bytes. A 5-minute recording uploads about 60 segments. */
@@ -898,6 +998,8 @@ function agentFrom(row: Record<string, unknown>): AgentRun {
     id: text(row.id), project_id: text(row.project_id), issue_id: text(row.issue_id), event_id: text(row.event_id), status: row.status as AgentRun['status'],
     trigger: row.trigger as AgentRun['trigger'], created_at: text(row.created_at), started_at: optional(row.started_at), finished_at: optional(row.finished_at),
     branch: optional(row.branch), pr_url: optional(row.pr_url), error: optional(row.error), output: optional(row.output),
+    runner: row.runner === 'github' ? 'github' : 'local', analysis: optional(row.analysis), external_url: optional(row.external_url),
+    pr_state: optional(row.pr_state) as AgentRun['pr_state'], pr_merged_at: optional(row.pr_merged_at),
   };
 }
 function text(value: unknown): string { return String(value); }

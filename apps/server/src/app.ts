@@ -3,7 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { formatAiContext, REPLAY_EVENT_KINDS, sanitizeEvent, sanitizeUrl, type Issue, type IssueSort, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { agentPrompt } from '@tracespider/agent';
+import { formatAiContext, REPLAY_EVENT_KINDS, sanitizeEvent, sanitizeUrl, type AgentRun, type Issue, type IssueSort, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { aiContext } from './ai.js';
 import { deliver, parseRule, publicRule, ruleMatches, type AlertMessage, type AlertRule, type RuleTrigger } from './alert-rules.js';
 import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
@@ -15,6 +17,7 @@ import { AuthStore } from './auth/store.js';
 import { assertLegacyToken, parseTrustProxy, resolveSecretKey, type TrustProxy } from './config.js';
 import { isInboundNoise, isLikelyExternalError } from './filters.js';
 import { IngestQueue, QueueFullError } from './ingest-queue.js';
+import { GITHUB_RUN_TIMEOUT_MS, GitHubAgentRunner, githubSettingsProblem, isActionsRunUrl, pullRequestNumber, sha256 } from './github.js';
 import { createMailerFromEnv, type Mailer } from './mailer.js';
 import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
@@ -47,6 +50,8 @@ export interface AppOptions {
   passwordLogin?: boolean;
   logger?: boolean;
   agentEnabled?: boolean;
+  /** fetch used for GitHub API calls of the github agent runner; tests pass a fake. */
+  githubFetch?: typeof fetch;
   ingestPerMinute?: number;
   /** Release Health sessions accepted per project per minute; defaults to TRACESPIDER_SESSIONS_PER_MINUTE (6000). */
   sessionsPerMinute?: number;
@@ -61,19 +66,21 @@ export interface AppOptions {
   eventsPerIssueHour?: number;
 }
 
-export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance & { store: Store }> {
+export type TraceSpiderApp = FastifyInstance & { store: Store; github: GitHubAgentRunner };
+
+export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp> {
   const legacyToken = options.apiToken ?? process.env.TRACESPIDER_API_TOKEN;
   assertLegacyToken(legacyToken);
   const secret = options.secretKey ? { key: options.secretKey, source: 'option' as const } : resolveSecretKey(options.databaseUrl);
   const trustProxy = options.trustProxy ?? parseTrustProxy(process.env.TRACESPIDER_TRUST_PROXY);
-  const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy }) as unknown as FastifyInstance & { store: Store };
+  const app = fastify({ logger: options.logger ?? false, bodyLimit: 1024 * 1024, trustProxy }) as unknown as TraceSpiderApp;
   const store = options.store ?? createStore(options.databaseUrl);
   store.eventsPerIssueHour = nonNegative('TRACESPIDER_EVENTS_PER_ISSUE_HOUR', options.eventsPerIssueHour ?? process.env.TRACESPIDER_EVENTS_PER_ISSUE_HOUR, 100);
   const secrets = new SecretBox(secret.key);
   store.useSecretCodec(secrets);
   await store.init();
   const encrypted = await store.encryptStoredSecrets();
-  if (encrypted) app.log.info(`Encrypted alert webhook secrets of ${encrypted} project(s) at rest`);
+  if (encrypted) app.log.info(`Encrypted stored secrets of ${encrypted} project(s) at rest`);
   app.store = store;
   const authStore = new AuthStore(store.db);
   if ('path' in secret && secret.path) app.log.info(`Using secret key file ${secret.path}. Back it up with the database; two-factor secrets cannot be decrypted without it.`);
@@ -136,7 +143,35 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     }
   };
   const touchesAgent = (settings: Project['settings'] | undefined) => Boolean(settings && ('agent' in settings || 'autoAgent' in settings));
+  /** Whether fix jobs of the project can run: the github runner needs a repository and token, the local runner a worker or command. */
+  const agentAvailable = (current: Project) => current.settings.agent?.runner === 'github'
+    ? Boolean(current.settings.agent.github?.repository && current.settings.agent.github.token)
+    : Boolean(options.agentEnabled || current.settings.agent?.command);
+  const agentProblem = (agent: unknown): string | null => {
+    if (agent === undefined || agent === null) return null;
+    if (typeof agent !== 'object' || Array.isArray(agent)) return 'agent must be an object';
+    const value = agent as Record<string, unknown>;
+    if (value.runner !== undefined && value.runner !== 'local' && value.runner !== 'github') return 'agent.runner must be local or github';
+    if (value.mode !== undefined && !['draft', 'pr', 'branch', 'analysis'].includes(value.mode as string)) return 'agent.mode must be draft, pr, branch, or analysis';
+    if (value.resolveOnMerge !== undefined && typeof value.resolveOnMerge !== 'boolean') return 'agent.resolveOnMerge must be true or false';
+    if (value.runner === 'github' && !value.github) return 'agent.github is required for the github runner';
+    return githubSettingsProblem(value.github);
+  };
+  /**
+   * Keeps only known GitHub fields. The token is write-only, so an update without one keeps the stored token,
+   * unless the repository or API URL changed: a token is never sent to a host it wasn't entered for.
+   */
+  const normalizeGitHub = (settings: Project['settings'] | undefined, current?: Project) => {
+    const github = settings?.agent?.github;
+    if (!settings?.agent || !github) return;
+    const previous = current?.settings.agent?.github;
+    const sameTarget = previous && previous.repository.toLowerCase() === github.repository.toLowerCase() && (previous.apiUrl ?? '') === (github.apiUrl ?? '');
+    const token = github.token ?? (sameTarget ? previous.token : undefined);
+    settings.agent.github = { repository: github.repository, ...(token ? { token } : {}), ...(github.eventType ? { eventType: github.eventType } : {}), ...(github.apiUrl ? { apiUrl: github.apiUrl } : {}) };
+  };
   const settingsProblem = (settings: Project['settings'] | undefined): string | null => {
+    const agent = agentProblem(settings?.agent);
+    if (agent) return agent;
     const email = settings?.emailAlerts;
     if (email === undefined || email === null) return null;
     if (typeof email !== 'object' || !Array.isArray(email.recipients)) return 'emailAlerts.recipients must be an array of email addresses';
@@ -187,7 +222,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const count = await store.recentEventCount(issue.id, new Date(Date.now() - (frequency.minutes - 1) * 60_000).toISOString());
       if (count >= frequency.events && await alertAllowed(key, cooldown)) sendToRule(rule, { ...message, trigger: 'frequency' as RuleTrigger, count, frequency }, request);
     }
-    if (!(result.isNew || result.isRegression) || !current.settings.autoAgent || !(options.agentEnabled || current.settings.agent?.command)) return;
+    if (!(result.isNew || result.isRegression) || !current.settings.autoAgent || !agentAvailable(current)) return;
     const minEvents = current.settings.agent?.minEvents ?? 1;
     const maxPerHour = current.settings.agent?.maxPerHour ?? 5;
     if (issue.event_count < minEvents || isLikelyExternalError(stored)) return;
@@ -397,6 +432,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!body?.name?.trim()) return reply.code(400).send({ error: 'name is required' });
     const problem = settingsProblem(body.settings);
     if (problem) return reply.code(400).send({ error: problem });
+    normalizeGitHub(body.settings);
     const created = await store.createProject(body.name.trim().slice(0, 128), body.settings);
     await auth.audit(request, 'project.created', created.id, { name: created.name });
     return reply.code(201).send({ project: publicProject(created), dsn: dsn(request, created, publicUrl), sentryDsn: sentryDsn(request, created, publicUrl) });
@@ -407,6 +443,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (touchesAgent(body?.settings) && !request.principal!.permissions.has('agent:configure')) return reply.code(403).send({ error: 'Missing permission: agent:configure', code: 'forbidden' });
     const problem = settingsProblem(body?.settings);
     if (problem) return reply.code(400).send({ error: problem });
+    normalizeGitHub(body?.settings, current);
     const updated = await store.updateProject(current.id, body);
     await auth.audit(request, 'project.updated', current.id, { name: body?.name, settings: body?.settings ? Object.keys(body.settings) : undefined });
     return { project: publicProject(updated!) };
@@ -528,12 +565,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const [issue, event] = await Promise.all([store.getIssue(current.id, issueId), store.getEvent(current.id, issueId, eventId)]);
     if (!issue || !event) return reply.code(404).send({ error: 'Issue or event not found' });
     if ((request.query as { format?: string }).format === 'json') return { issue, event };
-    const [recent, related, replay] = await Promise.all([
-      store.listEvents(current.id, issueId, 128),
-      event.trace_id ? store.getTraceEvents(current.id, event.trace_id, event.event_id) : Promise.resolve([]),
-      store.getReplayContext(current.id, event),
-    ]);
-    return reply.type('text/markdown; charset=utf-8').send(formatAiContext(issue, event, recent, related, replay));
+    return reply.type('text/markdown; charset=utf-8').send(await aiContext(store, current.id, issue, event));
   });
   const uploadArtifact = async (request: FastifyRequest, reply: FastifyReply) => {
     const current = await project(request, reply); if (!current) return;
@@ -597,7 +629,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
   app.post('/api/v1/projects/:projectId/issues/:issueId/agent-runs', { preHandler: auth.require('agent:run') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
-    if (!options.agentEnabled && !current.settings.agent?.command) return reply.code(503).send({ error: 'Agent is disabled. Configure a project-level agent or TRACESPIDER_AGENT_ENABLED=true.' });
+    if (!agentAvailable(current)) {
+      return reply.code(503).send({ error: current.settings.agent?.runner === 'github'
+        ? 'The github runner needs agent.github.repository and agent.github.token.'
+        : 'Agent is disabled. Configure a project-level agent or TRACESPIDER_AGENT_ENABLED=true.' });
+    }
     const { issueId } = request.params as { issueId: string };
     const issue = await store.getIssue(current.id, issueId);
     if (!issue) return reply.code(404).send({ error: 'Issue not found' });
@@ -611,7 +647,69 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     return { runs: await store.listAgentRuns(current.id, issueId) };
   });
 
-  registerMcp(app, store, auth, options.agentEnabled ?? false);
+
+  // Callbacks of the GitHub Actions workflow. The per-job token from the repository_dispatch payload is the only credential.
+  const github = new GitHubAgentRunner({ store, authStore, publicUrl, fetch: options.githubFetch, log: (message) => app.log.info(message) });
+  app.github = github;
+  const runForToken = async (request: FastifyRequest, reply: FastifyReply): Promise<{ run: AgentRun; tokenHash: string } | undefined> => {
+    const { runId } = request.params as { runId: string };
+    const token = /^Bearer (tsr_[\w-]{43})$/.exec(request.headers.authorization ?? '')?.[1];
+    const tokenHash = token ? sha256(token) : '';
+    const run = token ? await store.agentRunForToken(runId, tokenHash) : null;
+    if (!run || !run.started_at || Date.parse(run.started_at) < Date.now() - GITHUB_RUN_TIMEOUT_MS) {
+      await reply.code(401).send({ error: 'The run token is invalid, expired, or already used', code: 'unauthorized' });
+      return undefined;
+    }
+    return { run, tokenHash };
+  };
+  app.get('/api/v1/agent-runs/:runId', async (request, reply) => {
+    const found = await runForToken(request, reply); if (!found) return;
+    const { run } = found;
+    const [current, issue, event] = await Promise.all([store.getProject(run.project_id), store.getIssue(run.project_id, run.issue_id), store.getEvent(run.project_id, run.issue_id, run.event_id)]);
+    if (!current || !issue || !event) return reply.code(410).send({ error: 'The project, issue, or event no longer exists' });
+    const mode = current.settings.agent?.mode ?? 'draft';
+    return {
+      run_id: run.id, issue_id: issue.id, event_id: event.event_id, issue_title: issue.title, mode,
+      branch: `tracespider/${issue.id.slice(0, 8)}-${run.id.slice(-8)}`, base_branch: current.settings.agent?.baseBranch ?? null,
+      prompt: agentPrompt(issue, await aiContext(store, current.id, issue, event), mode),
+    };
+  });
+  app.post('/api/v1/agent-runs/:runId/result', async (request, reply) => {
+    const found = await runForToken(request, reply); if (!found) return;
+    const { run, tokenHash } = found;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const settings = (await store.getProject(run.project_id))?.settings.agent?.github;
+    const optionalText = (key: string, max: number): string | undefined | null => {
+      const value = body[key];
+      if (value === undefined || value === null || value === '') return undefined;
+      return typeof value === 'string' && value.length <= max ? value : null;
+    };
+    const status = body.status;
+    if (status !== 'running' && status !== 'succeeded' && status !== 'failed') return reply.code(400).send({ error: 'status must be running, succeeded, or failed' });
+    const externalUrl = optionalText('external_url', 500);
+    if (externalUrl === null || (externalUrl && !(settings && isActionsRunUrl(settings, externalUrl)))) return reply.code(400).send({ error: 'external_url must be a GitHub Actions run of the configured repository' });
+    if (status === 'running') {
+      if (externalUrl) await store.setAgentRunLink(run.id, tokenHash, externalUrl);
+      return { ok: true };
+    }
+    const prUrl = optionalText('pr_url', 500);
+    if (prUrl === null || (prUrl && !(settings && pullRequestNumber(settings, prUrl)))) return reply.code(400).send({ error: 'pr_url must be a pull request of the configured repository' });
+    const branch = optionalText('branch', 200);
+    if (branch === null || (branch && !/^[\w./-]{1,200}$/.test(branch))) return reply.code(400).send({ error: 'branch is not a valid branch name' });
+    const analysis = optionalText('analysis', 20_000);
+    const output = optionalText('output', 64_000);
+    const error = optionalText('error', 16_000);
+    if (analysis === null || output === null || error === null) return reply.code(400).send({ error: 'analysis, output, and error must be strings of at most 20,000, 64,000, and 16,000 characters' });
+    const finished = await store.completeAgentRunWithToken(run.id, tokenHash, {
+      status, branch, pr_url: prUrl, analysis, output, external_url: externalUrl,
+      error: status === 'failed' ? error ?? 'The GitHub Actions workflow reported a failure without details.' : undefined,
+    });
+    if (!finished) return reply.code(401).send({ error: 'The run token is invalid, expired, or already used', code: 'unauthorized' });
+    request.log.info(`Agent run ${run.id} ${status}${prUrl ? `: ${prUrl}` : ''}`);
+    return { ok: true, run: finished };
+  });
+
+  registerMcp(app, store, auth, agentAvailable);
   await app.register(fastifyStatic, { root: fileURLToPath(new URL('../public', import.meta.url)), prefix: '/' });
   app.setNotFoundHandler(async (request, reply) => {
     const legacyArtifact = request.method === 'PUT'
@@ -626,12 +724,22 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
     return reply.code(404).send({ error: 'Not found' });
   });
-  app.addHook('onClose', async () => { clearInterval(authPrune); await ingestQueue.close(); await store.close(); });
+  app.addHook('onClose', async () => { clearInterval(authPrune); github.stop(); await ingestQueue.close(); await store.close(); });
   return app;
 }
 
-function publicProject(project: Project): Omit<Project, 'settings'> & { settings: Omit<Project['settings'], 'alertWebhook'> & { alertWebhook?: Omit<NonNullable<Project['settings']['alertWebhook']>, 'secret'> } } {
-  return { ...project, settings: { ...project.settings, alertWebhook: project.settings.alertWebhook ? { url: project.settings.alertWebhook.url, triggers: project.settings.alertWebhook.triggers } : undefined } };
+/** Project settings without write-only secrets: the webhook signing secret and the GitHub token. */
+function publicProject(project: Project): Project {
+  const { alertWebhook, agent, ...settings } = project.settings;
+  const github = agent?.github;
+  return {
+    ...project,
+    settings: {
+      ...settings,
+      ...(alertWebhook ? { alertWebhook: { url: alertWebhook.url, triggers: alertWebhook.triggers } } : {}),
+      ...(agent ? { agent: { ...agent, github: github ? { repository: github.repository, eventType: github.eventType, apiUrl: github.apiUrl, tokenSet: Boolean(github.token) } : undefined } } : {}),
+    },
+  };
 }
 
 function dsn(request: FastifyRequest, project: Project, publicUrl?: string): string {

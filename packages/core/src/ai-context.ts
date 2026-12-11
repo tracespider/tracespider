@@ -1,4 +1,4 @@
-import type { Issue, StoredEvent } from './types.js';
+import type { AgentRun, Issue, StackFrame, StoredEvent } from './types.js';
 
 function json(value: unknown): string { return JSON.stringify(value ?? {}, null, 2); }
 
@@ -32,7 +32,21 @@ function patterns(events: StoredEvent[]): string[] {
 /** A session replay of the event, summarized with `summarizeReplay`. */
 export interface AiReplayContext { replay_id: string; actions: string[] }
 
-export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: StoredEvent[] = [event], relatedEvents: StoredEvent[] = [], replay?: AiReplayContext): string {
+/** Where an issue started: its first release and the release seen before it, with their commits when known. */
+export interface AiIntroducedContext { release: string; commit?: string; previous_release?: string; previous_commit?: string }
+
+/** An earlier agent run for the issue. */
+export interface AiFixAttempt { created_at: string; status: AgentRun['status']; pr_url?: string; pr_state?: AgentRun['pr_state']; pr_merged_at?: string; analysis?: string; error?: string }
+
+/** Optional evidence for the reproduction log. */
+export interface AiContextExtras {
+  replay?: AiReplayContext;
+  introduced?: AiIntroducedContext;
+  attempts?: AiFixAttempt[];
+}
+
+export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: StoredEvent[] = [event], relatedEvents: StoredEvent[] = [], extras: AiContextExtras = {}): string {
+  const { replay, introduced, attempts } = extras;
   const exception = event.exception?.values.at(-1);
   const frames = exception?.stacktrace?.frames ?? [];
   const lines = [
@@ -86,6 +100,25 @@ export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: 
       lines.push(`- ${related.timestamp} [${related.platform}/${related.release ?? 'no release'}] ${related.event_id}: ${error ? `${error.type}: ${error.value}` : related.message ?? 'event'}`);
     }
   }
+  if (introduced) {
+    lines.push('', '## Where it started', `- first seen ${issue.first_seen} in release ${introduced.release}${introduced.commit ? ` (commit ${introduced.commit})` : ''}`);
+    if (introduced.previous_release) lines.push(`- release seen before it: ${introduced.previous_release}${introduced.previous_commit ? ` (commit ${introduced.previous_commit})` : ''}`);
+    // Commits come from telemetry, so only plain hashes go into the suggested command.
+    if (introduced.commit && introduced.previous_commit && COMMIT.test(introduced.commit) && COMMIT.test(introduced.previous_commit)) {
+      const paths = sourcePaths(frames);
+      lines.push(`- suspect changes: \`git log --oneline ${introduced.previous_commit}..${introduced.commit}${paths.length ? ` -- ${paths.join(' ')}` : ''}\``);
+    }
+  }
+  if (attempts?.length) {
+    lines.push('', '## Previous fix attempts', 'Learn from these before changing code. A merged fix whose error came back did not address the root cause.');
+    for (const attempt of attempts.slice(0, 5)) {
+      const outcome = attempt.pr_state === 'merged' ? `PR ${attempt.pr_url} was merged${attempt.pr_merged_at ? ` ${attempt.pr_merged_at}` : ''}, but the error happened again`
+        : attempt.pr_state === 'closed' ? `PR ${attempt.pr_url} was closed without merging`
+          : attempt.pr_url ? `PR ${attempt.pr_url} is open` : attempt.status === 'failed' ? `failed: ${(attempt.error ?? 'no details').split('\n')[0].slice(0, 200)}` : attempt.status;
+      lines.push(`- ${attempt.created_at}: ${outcome}`);
+      if (attempt.analysis) lines.push(`  analysis: ${attempt.analysis.replace(/\s+/g, ' ').slice(0, 600)}`);
+    }
+  }
   lines.push('', '## Reproduction timeline', 'Replay these captured steps in order. Missing steps were not recorded.');
   if (event.breadcrumbs.length) {
     for (const crumb of event.breadcrumbs) lines.push(`1. ${crumb.timestamp} [${crumb.category}/${crumb.type ?? 'default'}] ${crumb.message}${crumb.data ? `\n   data: ${JSON.stringify(crumb.data)}` : ''}`);
@@ -99,6 +132,21 @@ export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: 
   lines.push('', '## Last HTTP request', '```bash', curl(event), '```', '', '### Request metadata', '```json', json(event.request), '```');
   lines.push('', '## Runtime and device', '```json', json(event.contexts), '```', '', '## Actor (redacted; do not expose in fixes or PRs)', '```json', json(event.user), '```');
   lines.push('', '## Tags', '```json', json(event.tags), '```', '', '## Extra context', '```json', json(event.extra), '```');
-  lines.push('', '## Agent contract', '- Reproduce before editing when a test harness is available.', '- Preserve public behavior except for the reported defect.', '- Add a focused regression test and run the project verification command.', '- Never include credentials, user identifiers, session identifiers, or raw event payloads in code, commits, or PRs.', '- In the PR, explain root cause, the evidence used, the fix, and the exact verification result. Mark unresolved uncertainty explicitly.', '');
+  lines.push('', '## Agent contract', '- Find the root cause first: what failed, why, and which evidence shows it. Fix the cause, not the symptom.', '- Reproduce before editing when a test harness is available.', '- Preserve public behavior except for the reported defect.', '- Add a focused regression test and run the project verification command.', '- Never include credentials, user identifiers, session identifiers, or raw event payloads in code, commits, or PRs.', '- In the PR, explain root cause, the evidence used, the fix, and the exact verification result. Mark unresolved uncertainty explicitly.', '');
   return lines.join('\n');
+}
+
+const COMMIT = /^[\da-f]{7,40}$/i;
+
+/** Source paths of the application frames, for `git log -- <paths>`. Bundled and dependency files are skipped. */
+function sourcePaths(frames: StackFrame[]): string[] {
+  const paths = new Set<string>();
+  for (const frame of [...frames].reverse()) {
+    if (frame.in_app === false || !frame.filename) continue;
+    const path = frame.filename.replace(/^webpack:\/\/[^/]*\//, '').replace(/^[a-z][a-z\d+.-]*:\/\/[^/]+\//i, '').replace(/^(?:\.\/)+/, '').replace(/[?#].*$/, '');
+    if (!path || path.includes('node_modules') || !/^[\w@+-][\w./@+-]*$/.test(path) || path.includes('..')) continue;
+    paths.add(path);
+    if (paths.size >= 5) break;
+  }
+  return [...paths];
 }

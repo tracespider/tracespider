@@ -46,11 +46,18 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - `@tracespider/cli`: `tracespider-cli sourcemaps inject` adds debug IDs to built scripts and their source maps without changing any mapping, and `tracespider-cli sourcemaps upload` uploads the maps with retries. Plugins for Vite, Rollup, webpack 5, and esbuild do both during the build, with options to delete the maps after upload and to fail the build on upload errors.
 - Session replay: `replayIntegration()` from `@tracespider/sdk/replay` records the page and sends the minute around each error, with text and form values masked and media blocked by default. The issue page plays the replay with markers for clicks and errors, the AI reproduction log and MCP list the user's actions around the error, and replays follow event retention. `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` limits uploads.
 - The browser SDK accepts `integrations`, and clients have `on('event' | 'queued', callback)` hooks for integrations.
+- Agent jobs can run in the application repository's GitHub Actions: with `agent.runner: "github"`, TraceSpider starts the workflow from `examples/github-autofix.yml` for each job and gives it a one-time token to read the prompt and report the PR, the root-cause analysis, and the run link. The GitHub token is stored encrypted and never returned by the API.
+- Every agent job writes a root-cause analysis, shown on the issue page and in the PR description, and `agent.mode: "analysis"` asks only for the analysis without changing code.
+- The AI reproduction log and agent prompts name the release where the issue started, its commit and the release before it, a `git log` command for the changes in between that touched the failing files, and earlier fix attempts with their outcome.
+- Fix PRs are tracked: a merged fix resolves its issue in the next release and is recorded in the audit log (turn this off with `agent.resolveOnMerge: false`), and a closed PR or a fix whose error came back allows a new attempt.
 - Sentry SDKs can report to TraceSpider by changing only the DSN. Each project gets a numeric ID for the Sentry DSN, which the Setup page shows and project creation returns as `sentryDsn`. Sentry sessions count toward the crash-free session rate, older Sentry SDKs can post to `/api/:projectId/store/`, and rate-limited responses tell Sentry SDKs to pause.
 
 ### Changed
 
 - Cross-origin requests are allowed only on ingest endpoints. Before, any URL that contained `events`, `envelope`, or `sessions` allowed them.
+- An issue whose fix PR was closed without merging, or whose merged fix didn't stop the error, can get a new agent job. Before, any earlier job with a PR blocked new ones.
+- The issue page's agent button is now **Run agent**, and agent runs show where they ran, the PR state, the workflow run, and the analysis.
+- Project agent settings are validated: `agent.runner`, `agent.mode`, `agent.resolveOnMerge`, and `agent.github` reject unknown values.
 
 - Ingest writes each batch with a fixed number of multi-row statements, however many issues it touches, so batches with many different errors are stored several times faster on Postgres. With Postgres, each instance now writes up to `TRACESPIDER_INGEST_CONCURRENCY` (default 4) batches in parallel. The health endpoint's `ingestPending` now also counts events that are being written.
 - The dashboard, documentation, and all other user-facing text are now in English.

@@ -1,6 +1,6 @@
 import { formatAiContext } from '@tracespider/core';
 
-export { runAgent, type AgentConfig, type AgentResult } from './runner.js';
+export { agentPrompt, runAgent, type AgentConfig, type AgentResult } from './runner.js';
 import { runAgent, type AgentConfig } from './runner.js';
 
 export interface AgentStore {
@@ -10,9 +10,9 @@ export interface AgentStore {
   getEvent(projectId: string, issueId: string, eventId: string): Promise<import('@tracespider/core').StoredEvent | null>;
   getTraceEvents(projectId: string, traceId: string, excludeId?: string): Promise<import('@tracespider/core').StoredEvent[]>;
   listEvents(projectId: string, issueId: string, limit?: number): Promise<import('@tracespider/core').StoredEvent[]>;
-  /** The user's actions in the event's session replay, when the store keeps replays. */
-  getReplayContext?(projectId: string, event: import('@tracespider/core').StoredEvent): Promise<import('@tracespider/core').AiReplayContext | undefined>;
-  finishAgentRun(id: string, result: { status: 'succeeded' | 'failed'; branch?: string; pr_url?: string; error?: string; output?: string }): Promise<void>;
+  /** Replay, release, and earlier fix evidence for the reproduction log, when the store has it. */
+  aiContextExtras?(projectId: string, issue: import('@tracespider/core').Issue, event: import('@tracespider/core').StoredEvent): Promise<import('@tracespider/core').AiContextExtras>;
+  finishAgentRun(id: string, result: { status: 'succeeded' | 'failed'; branch?: string; pr_url?: string; error?: string; output?: string; analysis?: string }): Promise<void>;
   recoverStaleAgentRuns(before: string): Promise<void>;
 }
 
@@ -61,13 +61,13 @@ export class AgentWorker {
       }
       const agentConfig: AgentConfig = { ...config, targetRepo: config.targetRepo, command: config.command };
       try {
-        const [events, related, replay] = await Promise.all([
+        const [events, related, extras] = await Promise.all([
           this.store.listEvents(run.project_id, run.issue_id, 128),
           event.trace_id ? this.store.getTraceEvents(run.project_id, event.trace_id, event.event_id) : Promise.resolve([]),
-          this.store.getReplayContext?.(run.project_id, event),
+          this.store.aiContextExtras?.(run.project_id, issue, event),
         ]);
-        const result = await runAgent(run, issue, formatAiContext(issue, event, events, related, replay), agentConfig);
-        await this.store.finishAgentRun(run.id, { status: 'succeeded', branch: result.branch, pr_url: result.prUrl, output: result.output });
+        const result = await runAgent(run, issue, formatAiContext(issue, event, events, related, extras), agentConfig);
+        await this.store.finishAgentRun(run.id, { status: 'succeeded', branch: result.branch || undefined, pr_url: result.prUrl, output: result.output, analysis: result.analysis });
         this.log(`Agent run ${run.id} succeeded${result.prUrl ? `: ${result.prUrl}` : ''}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

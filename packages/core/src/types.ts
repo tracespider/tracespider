@@ -95,14 +95,31 @@ export interface Project {
     autoAgent?: boolean;
     inboundFilters?: boolean;
     agent?: {
+      /** Where fix jobs run: `local` (default) runs `command` on the server, `github` starts a GitHub Actions workflow. */
+      runner?: 'local' | 'github';
       targetRepo?: string;
       command?: string;
       baseBranch?: string;
       verifyCommand?: string;
-      mode?: 'draft' | 'pr' | 'branch';
+      /** `analysis` writes a root-cause analysis without changing code. */
+      mode?: 'draft' | 'pr' | 'branch' | 'analysis';
       passEnv?: string[];
       minEvents?: number;
       maxPerHour?: number;
+      /** Resolve the issue in the next release when its fix pull request is merged. Default true. */
+      resolveOnMerge?: boolean;
+      /** The GitHub repository for the `github` runner and for tracking fix pull requests. */
+      github?: {
+        /** `owner/name`. */
+        repository: string;
+        /** Token that can send repository dispatches and read pull requests. Write-only: API responses show `tokenSet`. */
+        token?: string;
+        tokenSet?: boolean;
+        /** `repository_dispatch` event type. Default `tracespider-autofix`. */
+        eventType?: string;
+        /** API URL for GitHub Enterprise Server, such as `https://github.example.com/api/v3`. Default `https://api.github.com`. */
+        apiUrl?: string;
+      };
     };
   };
 }
@@ -165,6 +182,7 @@ export interface AgentRun {
   event_id: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed';
   trigger: 'manual' | 'auto';
+  runner?: 'local' | 'github';
   created_at: string;
   started_at?: string;
   finished_at?: string;
@@ -172,4 +190,11 @@ export interface AgentRun {
   pr_url?: string;
   error?: string;
   output?: string;
+  /** Root-cause analysis written by the agent, in Markdown. */
+  analysis?: string;
+  /** State of the fix pull request, tracked after the run. */
+  pr_state?: 'open' | 'merged' | 'closed';
+  pr_merged_at?: string;
+  /** The CI run that did the work, such as a GitHub Actions run. */
+  external_url?: string;
 }

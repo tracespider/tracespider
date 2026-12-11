@@ -1,5 +1,6 @@
-import { formatAiContext, type IssueSort } from '@tracespider/core';
+import type { IssueSort, Project } from '@tracespider/core';
 import type { FastifyInstance } from 'fastify';
+import { aiContext } from './ai.js';
 import type { Permission } from './auth/permissions.js';
 import type { Auth } from './auth/routes.js';
 import type { Store } from './store.js';
@@ -20,7 +21,7 @@ const TOOL_PERMISSIONS: Record<string, Permission> = {
   mark_issue_resolved: 'issue:write',
 };
 
-export function registerMcp(app: FastifyInstance, store: Store, auth: Auth, agentEnabled: boolean): void {
+export function registerMcp(app: FastifyInstance, store: Store, auth: Auth, agentAvailable: (project: Project) => boolean): void {
   app.post('/api/mcp', { preHandler: auth.require() }, async (request, reply) => {
     const principal = request.principal!;
     const body = request.body as { jsonrpc?: string; id?: string | number; method?: string; params?: Record<string, unknown> };
@@ -48,12 +49,7 @@ export function registerMcp(app: FastifyInstance, store: Store, auth: Auth, agen
       if (name === 'get_reproduction_pack') {
         const event = await store.getEvent(project.id, issue.id, args.eventId ?? issue.last_event_id);
         if (!event) return toolError(body.id, 'Event not found');
-        const [recent, related, replay] = await Promise.all([
-          store.listEvents(project.id, issue.id, 128),
-          event.trace_id ? store.getTraceEvents(project.id, event.trace_id, event.event_id) : Promise.resolve([]),
-          store.getReplayContext(project.id, event),
-        ]);
-        return toolResult(body.id, formatAiContext(issue, event, recent, related, replay));
+        return toolResult(body.id, await aiContext(store, project.id, issue, event));
       }
       if (name === 'mark_issue_resolved') {
         const updated = await store.updateIssueStatus(project.id, issue.id, 'resolved');
@@ -61,7 +57,7 @@ export function registerMcp(app: FastifyInstance, store: Store, auth: Auth, agen
         return toolResult(body.id, updated);
       }
       if (name === 'trigger_autofix') {
-        if (!agentEnabled && !project.settings.agent?.command) return toolError(body.id, 'Agent is not configured for this project');
+        if (!agentAvailable(project)) return toolError(body.id, 'Agent is not configured for this project');
         const run = await store.createAgentRun(project, issue, issue.last_event_id, 'manual');
         await auth.audit(request, 'agent.triggered', issue.id, { projectId: project.id, runId: run.id, via: 'mcp' });
         return toolResult(body.id, run);
