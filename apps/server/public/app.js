@@ -328,7 +328,32 @@ function tagsCard() {
   return `<section class="card facets"><h3>Tags · share of events</h3>${tags.map((tag) => `<div class="facet"><div class="facet-key">${esc(tag.key)}${tag.distinct > 5 ? ` <span>· ${tag.distinct.toLocaleString()} values</span>` : ''}</div>${tag.values.slice(0, 5).map((item) => `<button class="facet-value" data-search="${esc(tagSearch(tag.key, item.value))}" data-share="${(item.count / tag.total) * 100}" title="${esc(`${item.count.toLocaleString()} of ${tag.total.toLocaleString()} events. Click to find issues with ${tagSearch(tag.key, item.value)}`)}"><span class="facet-bar"></span><span class="facet-label">${esc(item.value)}</span><span class="number">${share(item.count, tag.total)}</span></button>`).join('')}</div>`).join('')}</section>`;
 }
 
+const replayId = (event) => { const id = event?.contexts?.replay?.replay_id; return typeof id === 'string' && /^[\da-f]{32}$/.test(id) ? id : null; };
+
+function replayCard(event) {
+  if (!replayId(event)) return '';
+  return `<section class="card ai-panel" id="replay-card"><div class="event-nav"><h3>Session replay</h3><button class="secondary" id="replay-load">Watch replay</button></div><p class="issue-meta">Recorded in the user's browser around this error. Text and form values are masked unless the app unmasked them.</p><div id="replay-view"></div></section>`;
+}
+
+async function loadReplay(event) {
+  const button = $('#replay-load');
+  button.disabled = true;
+  try {
+    const data = await json(`${projectPath()}/replays/${replayId(event)}`);
+    const { mountReplay } = await import('/replay.js');
+    state.replayCleanup?.();
+    state.replayCleanup = await mountReplay($('#replay-view'), data, event.event_id);
+    button.hidden = true;
+  } catch (error) {
+    button.disabled = false;
+    if (error.status === 404) { $('#replay-view').innerHTML = `<div class="empty">${esc(error.message)}</div>`; return; }
+    throw error;
+  }
+}
+
 function renderDetail() {
+  state.replayCleanup?.();
+  state.replayCleanup = undefined;
   const issue = state.issue; const event = state.events[state.eventIndex]; const exception = event?.exception?.values.at(-1); const frames = exception?.stacktrace?.frames || [];
   const actions = `${assigneeControl(issue)}<button class="secondary" id="copy-ai" ${event ? '' : 'disabled'}>Copy AI reproduction log</button>${can('agent:run') ? '<button class="secondary" id="agent-run">Agent fix PR</button>' : ''}${statusControls(issue)}`;
   const position = state.events.length ? `Event ${state.eventIndex + 1} of ${state.events.length}${state.moreEvents ? '+' : ''}` : 'No stored events';
@@ -336,7 +361,7 @@ function renderDetail() {
   <section class="card trend" id="issue-trend"></section>
   <div class="detail-grid"><section class="card"><h3>Stack trace · oldest call to throw site</h3><div class="stack">${frames.length ? frames.map((frame) => `<div class="frame ${frame.in_app !== false ? 'app' : ''}">${esc(frame.function || '<anonymous>')}<br><span>${esc(frame.filename || frame.abs_path)}:${frame.lineno || '?'}:${frame.colno || '?'}</span>${frame.context_line ? `<pre>${esc(frame.context_line)}</pre>` : ''}</div>`).join('') : `<pre>${esc(exception?.rawStack || event?.message || 'No stack trace')}</pre>`}</div></section>
   <div class="side-stack"><section class="card"><div class="event-nav"><h3>${position}</h3><div class="row-actions"><button class="secondary" id="newer-event" aria-label="Newer event" ${state.eventIndex > 0 ? '' : 'disabled'}>Newer</button><button class="secondary" id="older-event" aria-label="Older event" ${state.eventIndex < state.events.length - 1 || state.moreEvents ? '' : 'disabled'}>Older</button></div></div><dl class="kv"><dt>Event ID</dt><dd>${esc(event?.event_id || '—')}</dd><dt>Time</dt><dd>${esc(event?.timestamp || '—')}</dd><dt>Release</dt><dd>${esc(event?.release || '—')}</dd><dt>Route</dt><dd>${esc(event?.transaction || event?.contexts?.page?.path || '—')}</dd><dt>Browser</dt><dd>${esc([event?.contexts?.browser?.name, event?.contexts?.browser?.version].filter(Boolean).join(' ') || '—')}</dd><dt>Session</dt><dd>${esc(event?.session_id || '—')}</dd><dt>Trace</dt><dd>${esc(event?.trace_id || '—')}</dd><dt>Platform</dt><dd>${esc(event?.platform || '—')}</dd></dl></section>${tagsCard()}</div></div>
-  <section class="card ai-panel"><h3>User and system activity before the error</h3>${event?.breadcrumbs?.length ? event.breadcrumbs.map((crumb) => `<div class="crumb"><time>${new Date(crumb.timestamp).toLocaleTimeString('en-US', { hour12: false })}</time><div>${esc(crumb.message)}<small>${esc(crumb.category)} ${crumb.data ? esc(JSON.stringify(crumb.data)) : ''}</small></div></div>`).join('') : '<div class="empty">This event has no breadcrumbs</div>'}</section><section class="card ai-panel"><h3>Device, request, and custom context</h3><pre>${esc(JSON.stringify({ request: event?.request, user: event?.user, contexts: event?.contexts, tags: event?.tags, extra: event?.extra }, null, 2))}</pre></section><section class="card ai-panel" id="agent-runs"></section>`;
+  ${replayCard(event)}<section class="card ai-panel"><h3>User and system activity before the error</h3>${event?.breadcrumbs?.length ? event.breadcrumbs.map((crumb) => `<div class="crumb"><time>${new Date(crumb.timestamp).toLocaleTimeString('en-US', { hour12: false })}</time><div>${esc(crumb.message)}<small>${esc(crumb.category)} ${crumb.data ? esc(JSON.stringify(crumb.data)) : ''}</small></div></div>`).join('') : '<div class="empty">This event has no breadcrumbs</div>'}</section><section class="card ai-panel"><h3>Device, request, and custom context</h3><pre>${esc(JSON.stringify({ request: event?.request, user: event?.user, contexts: event?.contexts, tags: event?.tags, extra: event?.extra }, null, 2))}</pre></section><section class="card ai-panel" id="agent-runs"></section>`;
   renderTrend(state.issueSeries, $('#issue-trend'), 'This issue · events per hour, last 7 days');
   // Bar widths go through the CSSOM because the CSP forbids inline style attributes.
   $('#detail-view').querySelectorAll('.facet-value').forEach((button) => { button.querySelector('.facet-bar').style.width = `${Math.min(100, Number(button.dataset.share))}%`; });
@@ -348,6 +373,7 @@ function renderDetail() {
   if ($('#assignee')) $('#assignee').onchange = (change) => updateIssue({ assignee: change.target.value || null }, change.target.value ? `Assigned to ${assigneeName(change.target.value)}` : 'Unassigned');
   $('#newer-event').onclick = () => { state.eventIndex--; renderDetail(); };
   $('#older-event').onclick = olderEvent;
+  if ($('#replay-load')) $('#replay-load').onclick = () => loadReplay(event).catch((error) => toast(error.message));
   $('#detail-view').querySelectorAll('[data-search]').forEach((button) => { button.onclick = () => searchFor(button.dataset.search); });
   loadAgentRuns();
 }

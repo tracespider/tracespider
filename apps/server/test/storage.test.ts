@@ -91,7 +91,7 @@ describe('retention', () => {
 
       const removed = await store.prune(new Date(now - 30 * DAY).toISOString(), new Date(now - 90 * DAY).toISOString());
       // The stale issue's tags (level and environment) go with its user fingerprints.
-      assert.deepEqual(removed, { events: 2, sessions: 1, hourlyStats: 1, issueUsers: 1, issueTags: 2 });
+      assert.deepEqual(removed, { events: 2, sessions: 1, hourlyStats: 1, issueUsers: 1, issueTags: 2, replays: 0 });
       assert.equal(await count('SELECT COUNT(*) n FROM events'), 1);
       assert.equal(await count('SELECT COUNT(*) n FROM sessions'), 1);
       // Issues and their totals stay; only the hourly buckets older than the stats cutoff go.

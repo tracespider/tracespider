@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { formatAiContext, sanitizeEvent, type Issue, type IssueSort, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { formatAiContext, REPLAY_EVENT_KINDS, sanitizeEvent, sanitizeUrl, type Issue, type IssueSort, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import { deliver, parseRule, publicRule, ruleMatches, type AlertMessage, type AlertRule, type RuleTrigger } from './alert-rules.js';
 import { sendAlert, sendEmailAlert } from './alerts.js';
 import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
@@ -23,7 +23,7 @@ import { SearchError } from './search.js';
 import { fromSentryEvent, parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
 import { createStore, type IngestResult, type Store } from './storage.js';
-import type { IssueChange } from './store.js';
+import { REPLAY_LIMITS, type IssueChange } from './store.js';
 import { enrichEvent } from './tags.js';
 import { parseEvent } from './validation.js';
 
@@ -50,6 +50,8 @@ export interface AppOptions {
   ingestPerMinute?: number;
   /** Release Health sessions accepted per project per minute; defaults to TRACESPIDER_SESSIONS_PER_MINUTE (6000). */
   sessionsPerMinute?: number;
+  /** Replay segments accepted per project per minute; defaults to TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE (600). */
+  replaySegmentsPerMinute?: number;
   artifactStore?: ArtifactStore;
   ingestFlushMs?: number;
   ingestBatchSize?: number;
@@ -102,6 +104,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const limiter = new RateLimiter(options.ingestPerMinute ?? Number(process.env.TRACESPIDER_INGEST_PER_MINUTE ?? 600));
   // Separate bucket: one session per page view would otherwise use up the error quota.
   const sessionLimiter = new RateLimiter(options.sessionsPerMinute ?? Number(process.env.TRACESPIDER_SESSIONS_PER_MINUTE ?? 6000));
+  const replayLimiter = new RateLimiter(options.replaySegmentsPerMinute ?? Number(process.env.TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE ?? 600));
   const artifacts = options.artifactStore ?? (store.db.kind === 'sqlite'
     ? new LocalArtifactStore(process.env.TRACESPIDER_ARTIFACT_DIR ?? '.tracespider/artifacts')
     : new DatabaseArtifactStore(store));
@@ -222,9 +225,15 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.addHook('onSend', async (request, reply, payload) => {
     reply.header('x-content-type-options', 'nosniff');
     reply.header('referrer-policy', 'same-origin');
-    reply.header('x-frame-options', 'DENY');
     reply.header('cross-origin-opener-policy', 'same-origin');
-    reply.header('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    if (request.url.split('?')[0] === '/replay-frame.html') {
+      // The replay player rebuilds recorded pages here. They may load their own styles, fonts, and images, but never run script.
+      reply.header('x-frame-options', 'SAMEORIGIN');
+      reply.header('content-security-policy', "default-src 'none'; script-src 'none'; style-src 'unsafe-inline' http: https:; img-src http: https: data:; font-src http: https: data:; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri http: https:; frame-ancestors 'self'");
+    } else {
+      reply.header('x-frame-options', 'DENY');
+      reply.header('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    }
     if (request.protocol === 'https') reply.header('strict-transport-security', 'max-age=31536000');
     if (request.url.startsWith('/api/')) reply.header('cache-control', 'no-store');
     return payload;
@@ -357,6 +366,24 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!Array.isArray(results)) return results === undefined ? reply : reply.send(results);
     return { id: results[0]?.eventId ?? (body as { event_id?: string }).event_id ?? null };
   });
+  app.options('/api/v1/:projectId/replays/:replayId/segments/:segment', async (_request, reply) => reply.code(204).send());
+  app.post('/api/v1/:projectId/replays/:replayId/segments/:segment', { bodyLimit: 5 * 1024 * 1024 }, async (request, reply) => {
+    const current = await ingestProject(request, reply); if (!current) return;
+    const key = request.headers['x-tracespider-key'] ?? (request.query as { public_key?: string }).public_key;
+    if (!safeEqual(String(key ?? ''), current.public_key)) return reply.code(401).send({ error: 'Invalid public key' });
+    if (!originAllowed(current, request)) return reply.code(403).send({ error: 'Origin is not allowed' });
+    const { replayId, segment } = request.params as { replayId: string; segment: string };
+    if (!/^[\da-f]{32}$/.test(replayId)) return reply.code(400).send({ error: 'Replay ID must be 32 hexadecimal characters' });
+    const index = Number(segment);
+    if (!/^\d{1,3}$/.test(segment) || index >= REPLAY_LIMITS.segments) return reply.code(400).send({ error: `Segment must be a number from 0 to ${REPLAY_LIMITS.segments - 1}` });
+    const events = parseReplayEvents(jsonBody(request.body));
+    if (!events) return reply.code(400).send({ error: 'Body must be {"events":[...]} with replay events' });
+    if (!replayLimiter.allow(current.id, 1)) return reply.code(429).header('retry-after', '60').send({ error: 'Project replay rate limit exceeded' });
+    let result: Awaited<ReturnType<Store['putReplaySegment']>>;
+    try { result = await store.putReplaySegment(current.id, replayId, index, events); } catch (error) { return ingestUnavailable(error, request, reply); }
+    if (result === 'full') return reply.code(413).send({ error: 'The replay reached its size limit' });
+    return { stored: result === 'stored' };
+  });
   app.post('/api/v1/:projectId/envelope', sentryIngest);
   app.post('/api/:projectId/envelope/', sentryIngest);
 
@@ -488,17 +515,25 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     if (!change.status && change.assigneeId === undefined) return { error: 'Provide status, assignee, or both' };
     return change;
   };
+  app.get('/api/v1/projects/:projectId/replays/:replayId', { preHandler: auth.require('issue:read') }, async (request, reply) => {
+    const current = await project(request, reply); if (!current) return;
+    const { replayId } = request.params as { replayId: string };
+    const replay = /^[\da-f]{32}$/.test(replayId) ? await store.getReplay(current.id, replayId) : null;
+    if (!replay) return reply.code(404).send({ error: 'Replay not found. It was not uploaded or has expired.' });
+    return replay;
+  });
   app.get('/api/v1/projects/:projectId/issues/:issueId/events/:eventId/ai', { preHandler: auth.require('issue:read') }, async (request, reply) => {
     const current = await project(request, reply); if (!current) return;
     const { issueId, eventId } = request.params as { issueId: string; eventId: string };
     const [issue, event] = await Promise.all([store.getIssue(current.id, issueId), store.getEvent(current.id, issueId, eventId)]);
     if (!issue || !event) return reply.code(404).send({ error: 'Issue or event not found' });
     if ((request.query as { format?: string }).format === 'json') return { issue, event };
-    const [recent, related] = await Promise.all([
+    const [recent, related, replay] = await Promise.all([
       store.listEvents(current.id, issueId, 128),
       event.trace_id ? store.getTraceEvents(current.id, event.trace_id, event.event_id) : Promise.resolve([]),
+      store.getReplayContext(current.id, event),
     ]);
-    return reply.type('text/markdown; charset=utf-8').send(formatAiContext(issue, event, recent, related));
+    return reply.type('text/markdown; charset=utf-8').send(formatAiContext(issue, event, recent, related, replay));
   });
   const uploadArtifact = async (request: FastifyRequest, reply: FastifyReply) => {
     const current = await project(request, reply); if (!current) return;
@@ -612,7 +647,22 @@ function sentryDsn(request: FastifyRequest, project: Project, publicUrl?: string
 }
 
 /** Paths of the ingest endpoints, which browsers call cross-origin. */
-const INGEST_PATH = /^\/api\/(?:v1\/)?[^/?]+\/(?:events|sessions|envelope|store)\/?(?:\?|$)/;
+const INGEST_PATH = /^\/api\/(?:v1\/)?[^/?]+\/(?:events|sessions|envelope|store|replays\/[^/?]+\/segments\/[^/?]+)\/?(?:\?|$)/;
+
+/** Validates a replay upload. The player treats the content as untrusted; this only checks its shape. */
+function parseReplayEvents(body: unknown): ReplayEvent[] | undefined {
+  const events = (body as { events?: unknown } | undefined)?.events;
+  if (!Array.isArray(events) || !events.length || events.length > 200_000) return undefined;
+  for (const event of events as ReplayEvent[]) {
+    if (!event || typeof event !== 'object' || typeof event.t !== 'number' || !Number.isFinite(event.t) || !REPLAY_EVENT_KINDS.includes(event.k)) return undefined;
+    if (event.k === 'full' && (!event.node || typeof event.node !== 'object')) return undefined;
+    if (event.k === 'full' || event.k === 'nav') {
+      if (typeof event.url !== 'string') return undefined;
+      event.url = sanitizeUrl(event.url.slice(0, 4096));
+    }
+  }
+  return events as ReplayEvent[];
+}
 
 /** The event ID from an envelope header, which Sentry SDKs expect back even when the event was filtered. */
 function envelopeEventId(body: Buffer | string): string | null {

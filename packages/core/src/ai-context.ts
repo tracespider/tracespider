@@ -29,7 +29,10 @@ function patterns(events: StoredEvent[]): string[] {
   return lines;
 }
 
-export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: StoredEvent[] = [event], relatedEvents: StoredEvent[] = []): string {
+/** A session replay of the event, summarized with `summarizeReplay`. */
+export interface AiReplayContext { replay_id: string; actions: string[] }
+
+export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: StoredEvent[] = [event], relatedEvents: StoredEvent[] = [], replay?: AiReplayContext): string {
   const exception = event.exception?.values.at(-1);
   const frames = exception?.stacktrace?.frames ?? [];
   const lines = [
@@ -87,6 +90,12 @@ export function formatAiContext(issue: Issue, event: StoredEvent, recentEvents: 
   if (event.breadcrumbs.length) {
     for (const crumb of event.breadcrumbs) lines.push(`1. ${crumb.timestamp} [${crumb.category}/${crumb.type ?? 'default'}] ${crumb.message}${crumb.data ? `\n   data: ${JSON.stringify(crumb.data)}` : ''}`);
   } else lines.push('No breadcrumbs were captured. Enable SDK auto instrumentation or call addBreadcrumb.');
+  if (replay) {
+    lines.push('', '## Session replay', `- replay_id: ${replay.replay_id} (watch it on the issue page in TraceSpider)`,
+      'Recorded actions, relative to the error. Text and input values are masked unless the app unmasked them.');
+    if (replay.actions.length) lines.push(...replay.actions.map((action) => `- ${action}`));
+    else lines.push('- No user actions were recorded.');
+  }
   lines.push('', '## Last HTTP request', '```bash', curl(event), '```', '', '### Request metadata', '```json', json(event.request), '```');
   lines.push('', '## Runtime and device', '```json', json(event.contexts), '```', '', '## Actor (redacted; do not expose in fixes or PRs)', '```json', json(event.user), '```');
   lines.push('', '## Tags', '```json', json(event.tags), '```', '', '## Extra context', '```json', json(event.extra), '```');

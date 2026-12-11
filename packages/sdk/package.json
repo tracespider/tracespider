@@ -5,23 +5,58 @@
   "type": "module",
   "types": "./dist/browser.d.ts",
   "exports": {
-    ".": { "types": "./dist/browser.d.ts", "import": "./dist/browser.js" },
-    "./node": { "types": "./dist/node.d.ts", "import": "./dist/node.js" },
+    ".": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./replay": {
+      "types": "./dist/replay.d.ts",
+      "import": "./dist/replay.js"
+    },
     "./package.json": "./package.json"
   },
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "sideEffects": false,
-  "engines": { "node": ">=18.0.0" },
-  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
-  "repository": { "type": "git", "url": "git+https://github.com/tracespider/tracespider.git", "directory": "packages/sdk" },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tracespider/tracespider.git",
+    "directory": "packages/sdk"
+  },
   "homepage": "https://github.com/tracespider/tracespider#readme",
-  "bugs": { "url": "https://github.com/tracespider/tracespider/issues" },
-  "dependencies": { "@tracespider/core": "0.1.0" },
+  "bugs": {
+    "url": "https://github.com/tracespider/tracespider/issues"
+  },
+  "dependencies": {
+    "@tracespider/core": "0.1.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node --import tsx --test test/*.test.ts",
     "prepack": "npm run build"
   },
-  "keywords": ["error-monitoring", "observability", "browser", "nodejs", "tracespider"],
-  "license": "MIT"
+  "keywords": [
+    "error-monitoring",
+    "observability",
+    "browser",
+    "nodejs",
+    "tracespider"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "happy-dom": "^21.0.4"
+  }
 }

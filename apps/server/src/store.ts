@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, uuidV7, type AgentRun, type Issue, type IssueFilters, type Project, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, summarizeReplay, uuidV7, type AgentRun, type AiReplayContext, type Issue, type IssueFilters, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import type { AlertChannel, AlertRule, AlertRuleConfig } from './alert-rules.js';
 import { migrate } from './migrations.js';
 import { likePattern, parseIssueQuery } from './search.js';
@@ -532,6 +533,66 @@ export class Store {
     }
   }
 
+  /**
+   * Stores one segment of a session replay. Segments that were already stored are ignored, so uploads can be
+   * retried. Returns `full` when the replay would exceed `REPLAY_LIMITS`.
+   */
+  async putReplaySegment(projectId: string, replayId: string, segment: number, events: ReplayEvent[]): Promise<'stored' | 'duplicate' | 'full'> {
+    const json = JSON.stringify(events);
+    const content = gzipSync(json).toString('base64');
+    const bytes = Buffer.byteLength(json);
+    let start = Infinity; let end = -Infinity; let url: string | null = null;
+    for (const event of events) {
+      start = Math.min(start, event.t); end = Math.max(end, event.t);
+      if (!url && event.k === 'full') url = event.url;
+    }
+    const now = new Date().toISOString();
+    const startedAt = new Date(Number.isFinite(start) ? start : Date.now()).toISOString();
+    const endedAt = new Date(Number.isFinite(end) ? end : Date.now()).toISOString();
+    try {
+      return await this.db.transaction(async () => {
+        await this.db.query('INSERT INTO replays (project_id,id,started_at,ended_at,updated_at,url,segments,bytes) VALUES (?,?,?,?,?,?,0,0) ON CONFLICT(project_id,id) DO NOTHING',
+          [projectId, replayId, startedAt, endedAt, now, url]);
+        const inserted = await this.db.query('INSERT INTO replay_segments (project_id,replay_id,segment,created_at,bytes,content) VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,replay_id,segment) DO NOTHING RETURNING segment',
+          [projectId, replayId, segment, now, bytes, content]);
+        if (!inserted.length) return 'duplicate' as const;
+        const updated = await this.db.query(`UPDATE replays SET segments=segments+1,bytes=bytes+?,started_at=CASE WHEN ?<started_at THEN ? ELSE started_at END,
+          ended_at=CASE WHEN ?>ended_at THEN ? ELSE ended_at END,updated_at=?,url=COALESCE(url,?)
+          WHERE project_id=? AND id=? AND segments<? AND bytes+?<=? RETURNING segments`,
+        [bytes, startedAt, startedAt, endedAt, endedAt, now, url, projectId, replayId, REPLAY_LIMITS.segments, bytes, REPLAY_LIMITS.bytes]);
+        if (!updated.length) throw new ReplayFullError();
+        return 'stored' as const;
+      });
+    } catch (error) {
+      if (error instanceof ReplayFullError) return 'full';
+      throw error;
+    }
+  }
+
+  async getReplay(projectId: string, replayId: string): Promise<{ replay: ReplayInfo; events: ReplayEvent[] } | null> {
+    const [rows, segments] = await Promise.all([
+      this.db.query<Record<string, unknown>>('SELECT id,started_at,ended_at,url,segments,bytes FROM replays WHERE project_id=? AND id=?', [projectId, replayId]),
+      this.db.query<{ content: string }>('SELECT content FROM replay_segments WHERE project_id=? AND replay_id=? ORDER BY segment', [projectId, replayId]),
+    ]);
+    const row = rows[0];
+    if (!row) return null;
+    const events = segments.flatMap((item) => JSON.parse(gunzipSync(Buffer.from(item.content, 'base64')).toString('utf8')) as ReplayEvent[]);
+    events.sort((a, b) => a.t - b.t);
+    return {
+      replay: { id: text(row.id), started_at: text(row.started_at), ended_at: text(row.ended_at), url: row.url == null ? null : text(row.url), segments: Number(row.segments), bytes: Number(row.bytes) },
+      events,
+    };
+  }
+
+  /** The user's actions in the replay of an event, for the AI reproduction log. */
+  async getReplayContext(projectId: string, event: StoredEvent): Promise<AiReplayContext | undefined> {
+    const replayId = event.contexts?.replay?.replay_id;
+    if (typeof replayId !== 'string' || !/^[\da-f]{32}$/.test(replayId)) return undefined;
+    const replay = await this.getReplay(projectId, replayId);
+    if (!replay) return undefined;
+    return { replay_id: replayId, actions: summarizeReplay(replay.events, Date.parse(event.timestamp)) };
+  }
+
   async stats(projectId: string): Promise<{ events: number; issues: number; unresolved: number; affectedUsers: number; crashFreeSessions: number | null; series: Array<{ bucket: string; count: number }> }> {
     const [totals, series, sessions] = await Promise.all([
       this.db.query<{ count: number; unresolved: number; users: number; events: number }>(`SELECT COUNT(*) count,COALESCE(SUM(CASE WHEN status='unresolved' THEN 1 ELSE 0 END),0) unresolved,COALESCE(SUM(affected_users),0) users,COALESCE(SUM(event_count),0) events FROM issues WHERE project_id=?`, [projectId]),
@@ -669,11 +730,14 @@ export class Store {
   }
 
   private async pruneAll(eventsBefore: string, statsBefore: string): Promise<PruneResult> {
-    const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0, issueTags: 0 };
+    const result: PruneResult = { events: 0, sessions: 0, hourlyStats: 0, issueUsers: 0, issueTags: 0, replays: 0 };
     // Minute counts only serve frequency rules (up to 24 hours) and cooldowns only matter until they expire.
     await this.deleteInBatches('DELETE FROM issue_minute_stats WHERE (issue_id,minute_bucket) IN (SELECT issue_id,minute_bucket FROM issue_minute_stats WHERE minute_bucket<? LIMIT 2000) RETURNING issue_id', [new Date(Date.now() - 25 * 3600_000).toISOString().slice(0, 16)]);
     await this.deleteInBatches('DELETE FROM alert_state WHERE alert_key IN (SELECT alert_key FROM alert_state WHERE until<? LIMIT 2000) RETURNING alert_key', [new Date().toISOString()]);
     result.events = await this.deleteInBatches('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000) RETURNING id', [eventsBefore]);
+    // Replays follow event retention. Segments go first, in small batches, so no single statement deletes much data.
+    await this.deleteInBatches('DELETE FROM replay_segments WHERE (project_id,replay_id,segment) IN (SELECT project_id,replay_id,segment FROM replay_segments WHERE created_at<? LIMIT 2000) RETURNING segment', [eventsBefore]);
+    result.replays = await this.deleteInBatches('DELETE FROM replays WHERE (project_id,id) IN (SELECT project_id,id FROM replays WHERE updated_at<? LIMIT 2000) RETURNING id', [eventsBefore]);
     for (const { id } of await this.db.query<{ id: string }>('SELECT id FROM projects')) {
       result.sessions += await this.deleteInBatches('DELETE FROM sessions WHERE project_id=? AND session_id IN (SELECT session_id FROM sessions WHERE project_id=? AND started_at<? LIMIT 2000) RETURNING session_id', [id, id, eventsBefore]);
       result.hourlyStats += await this.deleteInBatches('DELETE FROM issue_hourly_stats WHERE project_id=? AND (issue_id,hour_bucket) IN (SELECT issue_id,hour_bucket FROM issue_hourly_stats WHERE project_id=? AND hour_bucket<? LIMIT 2000) RETURNING hour_bucket', [id, id, statsBefore.slice(0, 13)]);
@@ -791,7 +855,11 @@ function collectTags(counts: Map<string, TagCount>, issueId: string, events: Tra
   }
 }
 
-export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number; issueTags: number }
+export interface PruneResult { events: number; sessions: number; hourlyStats: number; issueUsers: number; issueTags: number; replays: number }
+export interface ReplayInfo { id: string; started_at: string; ended_at: string; url: string | null; segments: number; bytes: number }
+/** Per replay: at most this many segments and uncompressed bytes. A 5-minute recording uploads about 60 segments. */
+export const REPLAY_LIMITS = { segments: 100, bytes: 30 * 1024 * 1024 };
+class ReplayFullError extends Error {}
 export interface IssueTag { key: string; total: number; distinct: number; values: Array<{ value: string; count: number; first_seen: string; last_seen: string }> }
 
 const ISSUE_ORDER: Record<string, string> = {

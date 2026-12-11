@@ -11,6 +11,7 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Data protection**: Redaction of sensitive keys, Bearer tokens, and JWTs, true circular reference detection, URL parameter filtering, length limits, gzip, bounded exponential backoff retries, sampling, rate limiting, and retention cleanup.
 - **AI-friendly**: Structured Markdown with the exception chain, source for the top stack frames, a replayable timeline, the request as cURL, a profile of the latest 128 events, related events in the same trace, the commit, and constraints for agent fixes.
 - **Agent autofix**: Per-project repository configuration, environment variable allowlist, untrusted log boundaries, isolated worktrees, verification command, idempotent jobs, timeout recovery, hourly quota, and draft PRs by default.
+- **Session replay**: Optional, error-only recording of the minute around each error, with masked text and form values by default, a player on the issue page, and the user's actions in the AI reproduction log.
 - **Integrations**: Native SDK, [Sentry SDKs](#sentry-sdks) (errors and sessions, by changing only the DSN), OTLP/JSON Logs, and an MCP server for triage and fix actions.
 - **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
 - **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issue search and sorting, per-issue charts and tag breakdowns, older events, stack traces, breadcrumbs, assignment and resolve options, AI log copy, and agent actions are served by the same process.
@@ -76,6 +77,30 @@ The SDK sends events in batches without blocking your application and gzips them
 Identical errors (same level, type, message, and throw location) beyond `maxDuplicatesPerMinute` are dropped on the client, so an error thrown in a render loop cannot flood the server. The limit defaults to 10 per minute in the browser and is off in Node.js, where identical errors usually come from different users.
 
 Trace IDs link events that belong together: in the browser, every error and outgoing request on the same page view shares one trace ID (a new one starts when the path changes); in Node.js, `requestHandler()` continues the incoming `traceparent` or starts a trace per request, and calls made outside a request each get their own trace. The Node.js SDK raises `Error.stackTraceLimit` to 50 frames (V8 keeps 10 by default). In the browser, the SDK also provides `captureReactError()`, `createVueErrorHandler()`, and an optional summary of the DOM structure around the error (off by default).
+
+### Session replay
+
+The optional replay integration records the page in the browser and sends the recording only when an error is captured: the 30 to 60 seconds before the error, and 30 seconds after it. Pages without errors send nothing. The issue page plays the replay of each event, with a marker for every click and error, and the AI reproduction log lists the user's actions around the error (page loads, navigation, clicks, typing, checkboxes, scrolling, and viewport changes).
+
+```ts
+import { init } from '@tracespider/sdk';
+import { replayIntegration } from '@tracespider/sdk/replay';
+
+init({
+  dsn: 'https://PUBLIC_KEY@errors.example.com/api/v1/PROJECT_ID',
+  integrations: [replayIntegration({
+    bufferSeconds: 60,            // Activity kept in memory before an error
+    recordAfterErrorSeconds: 30,  // 0 sends only what happened before the error
+    sampleRate: 1,                // Share of page views that record
+    unmask: ['.product-title'],   // Show this text in the clear
+    block: ['.payment-form'],     // Replace these elements with placeholders
+  })],
+});
+```
+
+The recorder adds about 5.5 KB (minified and gzipped) and is only in your bundle when you import `@tracespider/sdk/replay`. Privacy is the default: all text is replaced with `*` (`maskAllText`), form values are masked (`maskAllInputs`; passwords, hidden fields, and card fields always are), and images, video, and audio become placeholders of the same size (`blockAllMedia`). Add `data-ts-mask`, `data-ts-unmask`, or `data-ts-block` to elements, or pass selectors as `mask`, `unmask`, and `block`. Scripts, frames, canvas, and event handler attributes are never recorded, and sensitive URL parameters are filtered. Style sheets are inlined where the browser allows it, including rules that CSS-in-JS libraries add in script; cross-origin style sheets, fonts, and unblocked images load from your site when the replay plays. Shadow DOM content and frames are not recorded.
+
+The dashboard rebuilds recordings in a sandboxed frame that cannot run script, and drops unsafe elements, attributes, and URLs, because anyone with the public key can upload a recording. Replays are kept as long as events (`TRACESPIDER_RETENTION_DAYS`); each replay is limited to 100 segments and 30 MB, and `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` limits uploads per project.
 
 ### Source maps
 
@@ -445,13 +470,14 @@ Common environment variables:
 | `TRACESPIDER_OIDC_ALLOWED_DOMAINS` / `_AUTO_CREATE` / `_DEFAULT_ROLE` | None / `true` when domains are set / `viewer` | Automatic sign-up rules |
 | `TRACESPIDER_OIDC_ROLE_CLAIM` / `_ROLE_MAP` | None | Sync roles from groups, e.g. `groups` and `admins=admin,devs=member` |
 | `TRACESPIDER_OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | Trust emails without `email_verified` (Entra ID and others) |
-| `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events and Release Health sessions; issues are kept |
+| `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events, session replays, and Release Health sessions; issues are kept |
 | `TRACESPIDER_STATS_RETENTION_DAYS` | `90` | Days to keep hourly event counts, and the affected-user fingerprints of issues not seen in that time; never shorter than `TRACESPIDER_RETENTION_DAYS` |
 | `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` | `100` | Events per issue and hour stored in full before sampling starts; `0` stores every event |
 | `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | Gzipped source map directory in SQLite mode |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | Ingest limit per project per instance |
 | `TRACESPIDER_INGEST_CONCURRENCY` | `4` | Postgres only: ingest batches each instance writes in parallel. Keep it below `TRACESPIDER_DB_POOL_SIZE` so API requests still get connections. SQLite always writes one batch at a time |
 | `TRACESPIDER_SESSIONS_PER_MINUTE` | `6000` | Release Health session limit per project per instance |
+| `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` | `600` | Session replay upload limit per project per instance |
 | `TRACESPIDER_API_TOKEN` | None | Deprecated full-access Bearer token, kept only for older deployments; also accepted as the setup code |
 
 Busy issues don't store every event. Each issue stores its first `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` events of an hour in full. After that, the k-th event of the hour is stored with probability limit/k, so an issue with 40,000 events in an hour stores about 700 of them, spread over the hour. Every event is still counted in the issue's totals, hourly chart, affected users, and alerts, and the event that creates or reopens an issue is always stored.
@@ -478,6 +504,7 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `POST /api/:projectId/store/`: A single Sentry event as JSON, for older Sentry SDKs, with the same authentication.
 - `POST /v1/logs`: OTLP/JSON Logs, with `X-TraceSpider-Key`; Protobuf is not supported. Only records with an `exception.*` attribute or a severity of ERROR or higher become events (the response reports the rest as `filtered`). Severities follow `severityNumber`, falling back to `severityText`, and the record's `traceId` links the event to its trace.
 - `POST /api/v1/:projectId/sessions`: Release Health session counts. The crash-free rate covers sessions started in the last 7 days.
+- `POST /api/v1/:projectId/replays/:replayId/segments/:segment`: One part of a session replay, `{events:[...]}`, with `X-TraceSpider-Key`; gzip supported. Repeated segments are ignored; a replay over its limit answers `413`.
 
 Ingest endpoints accept the project ID or its numeric `ingest_id` as `:projectId`, and allow cross-origin requests; other endpoints don't.
 - `POST /api/mcp`: MCP Streamable HTTP JSON-RPC.
@@ -486,6 +513,7 @@ Ingest endpoints accept the project ID or its numeric `ingest_id` as `:projectId
 - `GET /api/v1/projects/:id/issues?status=unresolved&query=foo&sort=events`: Issue search; see [Issue search](#issue-search). An invalid search answers `400` with `code: "invalid_search"`.
 - `GET/PATCH /api/v1/projects/:id/issues/:issueId`: Issue details with its 20 latest stored events; change `status`, `resolveIn`, `ignoreUntil`, and `assignee` (see [Issue workflow](#issue-workflow)).
 - `GET .../issues/:issueId/events?before=<ISO time>&limit=20`: Older stored events, newest first.
+- `GET /api/v1/projects/:id/replays/:replayId`: A session replay and all its recorded events (`issue:read`). An event's replay ID is in `contexts.replay.replay_id`.
 - `GET /api/v1/assignees`: Active accounts that issues can be assigned to (`issue:read`).
 - `GET .../issues/:issueId/tags`: The 10 most common values of each tag, with each tag's total and number of distinct values.
 - `GET .../issues/:issueId/stats?hours=168`: The issue's events per hour (up to 90 days).
@@ -516,4 +544,4 @@ npm run bench   # Ingest throughput through the HTTP route, in process, on a tem
 TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, events and sessions sent by the Sentry SDK client from `@sentry/core`, the legacy Sentry store endpoint, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
+`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. SDK tests record pages in happy-dom and check masking, blocking, DOM changes, input, navigation, style rules, and that recordings are only sent after an error. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Replay tests rebuild recorded pages in the dashboard player after every kind of DOM change, check that the player never rebuilds script, event handlers, frames, or unsafe URLs, and cover replay uploads, limits, the AI log, the player frame's security headers, and retention. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, events and sessions sent by the Sentry SDK client from `@sentry/core`, the legacy Sentry store endpoint, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.

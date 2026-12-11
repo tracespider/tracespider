@@ -62,6 +62,12 @@ export const fetchTransport: Transport = {
   },
 };
 
+/**
+ * `event` runs for every captured event before `beforeSend`, and may change it. `queued` runs once the event passed
+ * `beforeSend` and is queued for sending.
+ */
+export type ClientHook = 'event' | 'queued';
+
 export abstract class BaseClient {
   readonly options: ClientOptions;
   readonly dsn: Dsn;
@@ -77,6 +83,7 @@ export abstract class BaseClient {
   private retryAt = 0;
   private duplicates = new Map<string, { started: number; count: number }>();
   protected defaultMaxDuplicatesPerMinute = Infinity;
+  private hooks: Record<ClientHook, Array<(event: TraceSpiderEvent) => void>> = { event: [], queued: [] };
 
   constructor(options: ClientOptions) {
     this.options = options;
@@ -87,6 +94,18 @@ export abstract class BaseClient {
   abstract platform(): TraceSpiderEvent['platform'];
   protected abstract runtimeContexts(): Record<string, JsonObject>;
   protected currentScope(): Scope { return this.scope; }
+
+  /** Registers a hook, for integrations. Returns a function that removes it. */
+  on(hook: ClientHook, callback: (event: TraceSpiderEvent) => void): () => void {
+    this.hooks[hook].push(callback);
+    return () => { this.hooks[hook] = this.hooks[hook].filter((item) => item !== callback); };
+  }
+
+  private runHooks(hook: ClientHook, event: TraceSpiderEvent): void {
+    for (const callback of this.hooks[hook]) {
+      try { callback(event); } catch (error) { this.log(error); }
+    }
+  }
 
   setUser(user: TraceSpiderEvent['user']): void { this.currentScope().user = user; }
   setTag(key: string, value: string): void { this.currentScope().tags[key] = value; }
@@ -128,6 +147,7 @@ export abstract class BaseClient {
       event_id: id,
     };
     if (this.isDuplicateBurst(event)) return id;
+    this.runHooks('event', event);
     const task = this.prepareAndQueue(event);
     this.preparing.add(task);
     void task.finally(() => this.preparing.delete(task));
@@ -162,6 +182,7 @@ export abstract class BaseClient {
       if (this.options.beforeSend) event = await this.options.beforeSend(event);
       if (!event) return;
       this.queue.push(event);
+      this.runHooks('queued', event);
       const max = this.options.maxQueueSize ?? 30;
       if (this.queue.length > max) this.queue.splice(0, this.queue.length - max);
       if (this.queue.length >= 20) void this.sendBatch();

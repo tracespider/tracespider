@@ -140,6 +140,23 @@ const migrations: Migration[] = [
       'CREATE UNIQUE INDEX IF NOT EXISTS projects_ingest_id ON projects(ingest_id)',
     ],
   },
+  {
+    id: 10,
+    name: 'replays',
+    // Segments are gzip-compressed JSON, stored as base64 text so SQLite and Postgres share one schema.
+    statements: [
+      `CREATE TABLE IF NOT EXISTS replays (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,id TEXT NOT NULL,started_at TEXT NOT NULL,ended_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,url TEXT,segments INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS replay_segments (
+        project_id TEXT NOT NULL,replay_id TEXT NOT NULL,segment INTEGER NOT NULL,created_at TEXT NOT NULL,bytes INTEGER NOT NULL,content TEXT NOT NULL,
+        PRIMARY KEY(project_id,replay_id,segment),FOREIGN KEY(project_id,replay_id) REFERENCES replays(project_id,id) ON DELETE CASCADE
+      )`,
+      'CREATE INDEX IF NOT EXISTS replays_updated ON replays(updated_at)',
+      'CREATE INDEX IF NOT EXISTS replay_segments_created ON replay_segments(created_at)',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

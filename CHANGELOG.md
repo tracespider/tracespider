@@ -44,6 +44,8 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Alert rules: alert on new issues, regressions, spikes, or N events within M minutes, filtered by level and environment, and send to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email. Rules are managed on the Setup page or through `/api/v1/projects/:id/alert-rules`, can send a test alert, and store channel URLs and secrets encrypted.
 - The issue page shows the issue's events per hour, its most common tag values (click one to search for it), assignment and resolve options, and Newer/Older buttons to step through stored events. The issue list adds an Ignored filter and sorting.
 - `@tracespider/cli`: `tracespider-cli sourcemaps inject` adds debug IDs to built scripts and their source maps without changing any mapping, and `tracespider-cli sourcemaps upload` uploads the maps with retries. Plugins for Vite, Rollup, webpack 5, and esbuild do both during the build, with options to delete the maps after upload and to fail the build on upload errors.
+- Session replay: `replayIntegration()` from `@tracespider/sdk/replay` records the page and sends the minute around each error, with text and form values masked and media blocked by default. The issue page plays the replay with markers for clicks and errors, the AI reproduction log and MCP list the user's actions around the error, and replays follow event retention. `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` limits uploads.
+- The browser SDK accepts `integrations`, and clients have `on('event' | 'queued', callback)` hooks for integrations.
 - Sentry SDKs can report to TraceSpider by changing only the DSN. Each project gets a numeric ID for the Sentry DSN, which the Setup page shows and project creation returns as `sentryDsn`. Sentry sessions count toward the crash-free session rate, older Sentry SDKs can post to `/api/:projectId/store/`, and rate-limited responses tell Sentry SDKs to pause.
 
 ### Changed
@@ -90,6 +92,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 
 ### Fixed
 
+- The browser SDK no longer records its own Release Health session request as an HTTP breadcrumb.
 - Sentry SDKs rejected TraceSpider DSNs, because they require the project ID in a DSN to be a number. Use the new Sentry DSN from the Setup page.
 
 - A write batch that contained the same event ID twice (for example a beacon and its retry arriving together) failed as a whole and was retried indefinitely. The event is now stored once.

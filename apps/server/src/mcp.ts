@@ -48,8 +48,12 @@ export function registerMcp(app: FastifyInstance, store: Store, auth: Auth, agen
       if (name === 'get_reproduction_pack') {
         const event = await store.getEvent(project.id, issue.id, args.eventId ?? issue.last_event_id);
         if (!event) return toolError(body.id, 'Event not found');
-        const [recent, related] = await Promise.all([store.listEvents(project.id, issue.id, 128), event.trace_id ? store.getTraceEvents(project.id, event.trace_id, event.event_id) : Promise.resolve([])]);
-        return toolResult(body.id, formatAiContext(issue, event, recent, related));
+        const [recent, related, replay] = await Promise.all([
+          store.listEvents(project.id, issue.id, 128),
+          event.trace_id ? store.getTraceEvents(project.id, event.trace_id, event.event_id) : Promise.resolve([]),
+          store.getReplayContext(project.id, event),
+        ]);
+        return toolResult(body.id, formatAiContext(issue, event, recent, related, replay));
       }
       if (name === 'mark_issue_resolved') {
         const updated = await store.updateIssueStatus(project.id, issue.id, 'resolved');

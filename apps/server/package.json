@@ -27,7 +27,9 @@
   "devDependencies": {
     "@sentry/core": "^11.26.0",
     "@tracespider/cli": "0.1.0",
-    "@types/pg": "^8.15.6"
+    "@tracespider/sdk": "0.1.0",
+    "@types/pg": "^8.15.6",
+    "happy-dom": "^21.0.4"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

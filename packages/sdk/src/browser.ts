@@ -5,6 +5,14 @@ export interface BrowserOptions extends ClientOptions {
   autoInstrument?: boolean;
   tracePropagationTargets?: Array<string | RegExp>;
   captureDomSnapshot?: boolean;
+  /** Optional features such as `replayIntegration()` from `@tracespider/sdk/replay`. */
+  integrations?: BrowserIntegration[];
+}
+
+/** An optional feature. `setup` runs once when the client starts and may return a function that stops it. */
+export interface BrowserIntegration {
+  name: string;
+  setup(client: BrowserClient): void | (() => void);
 }
 let defaultClient: BrowserClient | undefined;
 
@@ -12,14 +20,23 @@ export class BrowserClient extends BaseClient {
   private cleanups: Array<() => void> = [];
   protected override defaultMaxDuplicatesPerMinute = 10;
   private pagePath = location.pathname;
+  /** URL prefix of this project's ingest endpoints; the SDK's own requests to them are not breadcrumbs. */
+  readonly ingestBase: string;
 
   constructor(options: BrowserOptions) {
     super(options);
+    this.ingestBase = this.dsn.endpoint.replace(/events$/, '');
     // One trace per page view: errors and the requests made on the same page share a trace ID.
     this.scope.trace_id = eventId();
     this.addBreadcrumb({ category: 'navigation', type: 'navigation', message: 'Page loaded', data: { url: location.href } });
     if (options.autoInstrument !== false) this.instrument();
     this.reportSession();
+    for (const integration of options.integrations ?? []) {
+      try {
+        const stop = integration.setup(this);
+        if (stop) this.cleanups.push(stop);
+      } catch (error) { this.log(error); }
+    }
   }
 
   platform() { return 'javascript' as const; }
@@ -49,14 +66,14 @@ export class BrowserClient extends BaseClient {
   }
 
   private instrument(): void {
-    this.on(window, 'error', (event) => this.captureException(event.error ?? event.message, { type: 'window.onerror', handled: false }));
-    this.on(window, 'unhandledrejection', (event: PromiseRejectionEvent) => this.captureException(event.reason, { type: 'unhandledrejection', handled: false }));
-    this.on(document, 'click', (event) => {
+    this.listen(window, 'error', (event) => this.captureException(event.error ?? event.message, { type: 'window.onerror', handled: false }));
+    this.listen(window, 'unhandledrejection', (event: PromiseRejectionEvent) => this.captureException(event.reason, { type: 'unhandledrejection', handled: false }));
+    this.listen(document, 'click', (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
       this.addBreadcrumb({ category: 'ui.click', type: 'user', message: `Click ${selector(target)}`, data: { path: location.pathname } });
     }, true);
-    this.on(window, 'popstate', () => this.navigation('popstate'));
+    this.listen(window, 'popstate', () => this.navigation('popstate'));
     for (const method of ['pushState', 'replaceState'] as const) {
       const original = history[method];
       history[method] = (...args) => {
@@ -69,7 +86,7 @@ export class BrowserClient extends BaseClient {
     this.instrumentFetch();
     this.instrumentXhr();
     this.instrumentConsole();
-    this.on(window, 'pagehide', () => this.flushPageHide());
+    this.listen(window, 'pagehide', () => this.flushPageHide());
   }
 
   private reportSession(): void {
@@ -113,7 +130,7 @@ export class BrowserClient extends BaseClient {
       const request = input instanceof Request ? input : undefined;
       const method = init?.method ?? request?.method ?? 'GET';
       const url = request?.url ?? String(input);
-      if (url.startsWith(client.dsn.endpoint)) return original.call(this, input, init);
+      if (url.startsWith(client.ingestBase)) return original.call(this, input, init);
       const started = Date.now();
       const trace = client['traceHeaders'](url);
       const headers = new Headers(init?.headers ?? request?.headers);
@@ -200,9 +217,9 @@ export class BrowserClient extends BaseClient {
     this.restoreEvents(unsent);
   }
 
-  private on<K extends keyof WindowEventMap>(target: Window, type: K, listener: (event: WindowEventMap[K]) => void): void;
-  private on(target: Document, type: string, listener: (event: Event) => void, capture?: boolean): void;
-  private on(target: Window | Document, type: string, listener: EventListener, capture = false): void {
+  private listen<K extends keyof WindowEventMap>(target: Window, type: K, listener: (event: WindowEventMap[K]) => void): void;
+  private listen(target: Document, type: string, listener: (event: Event) => void, capture?: boolean): void;
+  private listen(target: Window | Document, type: string, listener: EventListener, capture = false): void {
     target.addEventListener(type, listener, capture);
     this.cleanups.push(() => target.removeEventListener(type, listener, capture));
   }

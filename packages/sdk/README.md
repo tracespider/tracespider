@@ -31,6 +31,17 @@ addBreadcrumb({ category: 'checkout', message: 'Submitted order' });
 
 By default, the SDK captures global errors, unhandled promise rejections, semantic clicks, navigation, Fetch/XHR, error response summaries, and console breadcrumbs, and links them to the backend through W3C `traceparent`. It also provides `captureReactError()`, `createVueErrorHandler()`, and an optional DOM structure summary. Cookies, Authorization headers, tokens, passwords, and similar values are filtered by default; extend the filtering with `denyKeys` and `beforeSend`. On initialization, the SDK reports one session per release for the crash-free session rate.
 
+### Session replay
+
+```ts
+import { init } from '@tracespider/sdk';
+import { replayIntegration } from '@tracespider/sdk/replay';
+
+init({ dsn: 'https://PUBLIC_KEY@errors.example.com/api/v1/PROJECT_ID', integrations: [replayIntegration()] });
+```
+
+The replay integration records the page and sends the recording only when an error is captured: up to `bufferSeconds` (default 60) before the error and `recordAfterErrorSeconds` (default 30) after it. Text and form values are masked and images, video, and audio are blocked by default (`maskAllText`, `maskAllInputs`, `blockAllMedia`); use `data-ts-unmask`, `data-ts-mask`, and `data-ts-block` attributes or the `unmask`, `mask`, and `block` selector options to change that per element. `sampleRate` sets the share of page views that record. The recorder is only bundled when you import `@tracespider/sdk/replay`.
+
 ## Node.js / Express
 
 ```ts
