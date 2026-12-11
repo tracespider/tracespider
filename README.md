@@ -15,8 +15,9 @@ Lightweight, self-hostable, AI-native error monitoring. A single process handles
 - **Integrations**: Native SDK, [Sentry SDKs](#sentry-sdks) (errors and sessions, by changing only the DSN), OTLP/JSON Logs, and an MCP server for triage and fix actions.
 - **Alert rules**: New issues, regressions, spikes, or N events within M minutes, filtered by level and environment, sent to Slack, Microsoft Teams, Discord, Feishu/Lark, DingTalk, WeCom, signed webhooks, or email, with a cooldown shared by all instances.
 - **Lightweight dashboard**: No frontend framework or runtime CDN. Metrics, a 7-day hourly event chart, issue search and sorting, per-issue charts and tag breakdowns, older events, stack traces, breadcrumbs, assignment and resolve options, AI log copy, and agent actions are served by the same process.
-- **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, teams that limit which projects members see, take issue assignments, and receive email alerts (synced from identity provider groups if you like), scoped API tokens, an audit log, and a server-side CLI for recovery.
+- **Accounts and permissions**: Email and password, OIDC single sign-on, and passkey sign-in; TOTP two-factor authentication with recovery codes; invite-only members, four roles, teams that limit which projects members see, take issue assignments, and receive email alerts (synced from identity provider groups if you like), SCIM 2.0 provisioning of accounts and teams from Okta, Microsoft Entra ID, and other identity providers, scoped API tokens, an audit log, and a server-side CLI for recovery.
 - **Email**: Optional SMTP for email alerts, self-service password reset, and invitation emails.
+- **Optional storage for scale**: Source maps and session replays in S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, and others), and raw events in ClickHouse. Both are off by default, need no extra packages, and are turned on with environment variables.
 
 ## Quick start
 
@@ -100,7 +101,7 @@ init({
 
 The recorder adds about 5.5 KB (minified and gzipped) and is only in your bundle when you import `@tracespider/sdk/replay`. Privacy is the default: all text is replaced with `*` (`maskAllText`), form values are masked (`maskAllInputs`; passwords, hidden fields, and card fields always are), and images, video, and audio become placeholders of the same size (`blockAllMedia`). Add `data-ts-mask`, `data-ts-unmask`, or `data-ts-block` to elements, or pass selectors as `mask`, `unmask`, and `block`. Scripts, frames, canvas, and event handler attributes are never recorded, and sensitive URL parameters are filtered. Style sheets are inlined where the browser allows it, including rules that CSS-in-JS libraries add in script; cross-origin style sheets, fonts, and unblocked images load from your site when the replay plays. Shadow DOM content and frames are not recorded.
 
-The dashboard rebuilds recordings in a sandboxed frame that cannot run script, and drops unsafe elements, attributes, and URLs, because anyone with the public key can upload a recording. Replays are kept as long as events (`TRACESPIDER_RETENTION_DAYS`); each replay is limited to 100 segments and 30 MB, and `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` limits uploads per project.
+The dashboard rebuilds recordings in a sandboxed frame that cannot run script, and drops unsafe elements, attributes, and URLs, because anyone with the public key can upload a recording. Replays are kept as long as events (`TRACESPIDER_RETENTION_DAYS`); each replay is limited to 100 segments and 30 MB, and `TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE` limits uploads per project. Recordings are stored in the database unless [S3 storage](#object-storage-s3) is configured.
 
 ### Source maps
 
@@ -440,6 +441,26 @@ By default everyone sees every project, as before. An owner can set **Project ac
 
 Deleting a team removes the access it gave and unassigns its issues. Team changes are recorded in the audit log.
 
+### SCIM provisioning
+
+TraceSpider implements SCIM 2.0 at `https://your-host/scim/v2`, so an identity provider such as Okta or Microsoft Entra ID can create accounts, keep their names and emails current, deactivate them when people leave, and manage teams as groups.
+
+1. As an owner, open **Members and teams**, and under **Security policy → SCIM provisioning** select **Create token**. The token is shown once; only a hash is stored. Creating a new token replaces the old one, and **Turn off** revokes it.
+2. In the identity provider, add a SCIM app with the base URL shown there (it uses `TRACESPIDER_PUBLIC_URL`) and the token as the bearer token or "API token".
+
+How provisioned accounts behave:
+
+- Users are accounts and Groups are teams. A user's email is its primary work email, or `userName` when that is an email address. `userName` may differ from the email (Entra ID user principal names, for example) and is used for lookups.
+- New accounts are viewers unless the request sends a `roles` value of `admin`, `member`, or `viewer`. The owner role cannot be assigned through SCIM, and an owner's role is never changed by it.
+- Provisioned accounts have no password. People sign in with [single sign-on](#single-sign-on-oidc), which matches them by verified email, or with a passkey.
+- An existing account with the same email, for example one created from an invitation, is linked to the identity provider instead of duplicated.
+- `active: false` disables the account and ends its sessions; its API tokens stop working. `DELETE` removes the account with its sessions, tokens, and team memberships, and unassigns its issues. Neither works on the last active owner.
+- Groups create teams with a slug derived from the name. Renaming a group keeps the slug. Deleting a group deletes the team. Which projects a team can open is still set in TraceSpider.
+- Supported: `GET`/`POST /Users`, `GET`/`PUT`/`PATCH`/`DELETE /Users/:id`, the same for `/Groups`, `ServiceProviderConfig`, `ResourceTypes`, `Schemas`, `attribute eq "value"` filters on `userName`, `externalId`, `emails.value`, `displayName`, and `id`, paging with `startIndex` and `count` (up to 200), and `excludedAttributes=members`. Bulk operations, sorting, and ETags are not supported. Attributes that TraceSpider doesn't store, such as titles and phone numbers, are accepted and ignored.
+- Every change is recorded in the audit log with the actor `scim`.
+
+Use either SCIM groups or `TRACESPIDER_OIDC_TEAM_MAP` for a team's members, not both, or the two will undo each other's changes.
+
 ### API tokens
 
 CI, MCP clients, and scripts use tokens starting with `tsp_`, created on the **API Token** page:
@@ -525,7 +546,12 @@ Common environment variables:
 | `TRACESPIDER_RETENTION_DAYS` | `30` | Days to keep raw events, session replays, and Release Health sessions; issues are kept |
 | `TRACESPIDER_STATS_RETENTION_DAYS` | `90` | Days to keep hourly event counts, and the affected-user fingerprints of issues not seen in that time; never shorter than `TRACESPIDER_RETENTION_DAYS` |
 | `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` | `100` | Events per issue and hour stored in full before sampling starts; `0` stores every event |
-| `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | Gzipped source map directory in SQLite mode |
+| `TRACESPIDER_ARTIFACT_DIR` | `.tracespider/artifacts` | Gzipped source map directory in SQLite mode, when S3 storage is not configured |
+| `TRACESPIDER_S3_BUCKET` | None | Store source maps and session replays in this S3-compatible bucket; see [Object storage: S3](#object-storage-s3) |
+| `TRACESPIDER_S3_REGION` / `_ENDPOINT` | `AWS_REGION` or `us-east-1` / `https://s3.<region>.amazonaws.com` | Region and service URL for other S3-compatible services |
+| `TRACESPIDER_S3_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` / `_SESSION_TOKEN` | The `AWS_*` equivalents | Credentials for the bucket |
+| `TRACESPIDER_S3_FORCE_PATH_STYLE` / `_PREFIX` | `false` / None | Path-style addressing (MinIO), and a key prefix for a shared bucket |
+| `TRACESPIDER_CLICKHOUSE_URL` | None | Keep raw events in ClickHouse, e.g. `https://user:password@host:8443/database`; see [Raw events in ClickHouse](#raw-events-in-clickhouse) |
 | `TRACESPIDER_INGEST_PER_MINUTE` | `600` | Ingest limit per project per instance |
 | `TRACESPIDER_INGEST_CONCURRENCY` | `4` | Postgres only: ingest batches each instance writes in parallel. Keep it below `TRACESPIDER_DB_POOL_SIZE` so API requests still get connections. SQLite always writes one batch at a time |
 | `TRACESPIDER_SESSIONS_PER_MINUTE` | `6000` | Release Health session limit per project per instance |
@@ -535,6 +561,46 @@ Common environment variables:
 Busy issues don't store every event. Each issue stores its first `TRACESPIDER_EVENTS_PER_ISSUE_HOUR` events of an hour in full. After that, the k-th event of the hour is stored with probability limit/k, so an issue with 40,000 events in an hour stores about 700 of them, spread over the hour. Every event is still counted in the issue's totals, hourly chart, affected users, and alerts, and the event that creates or reopens an issue is always stored.
 
 Retention cleanup runs at startup and then hourly, in batches of 2,000 rows, until nothing older than the cutoff remains.
+
+### Object storage: S3
+
+Set a bucket to keep uploaded source maps and session replay recordings in S3-compatible object storage instead of the database or the local disk. This keeps the database small and lets every instance read the same artifacts without a shared volume. TraceSpider signs requests itself (Signature Version 4), so no AWS SDK is installed.
+
+```bash
+export TRACESPIDER_S3_BUCKET=tracespider-artifacts
+export TRACESPIDER_S3_REGION=eu-west-1
+export TRACESPIDER_S3_ACCESS_KEY_ID=...
+export TRACESPIDER_S3_SECRET_ACCESS_KEY=...
+# Other services: set the endpoint. MinIO also needs path-style addressing.
+export TRACESPIDER_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com   # Cloudflare R2 (region: auto)
+export TRACESPIDER_S3_ENDPOINT=http://minio:9000 TRACESPIDER_S3_FORCE_PATH_STYLE=true
+export TRACESPIDER_S3_PREFIX=prod/     # Optional, to share a bucket
+```
+
+- The standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_REGION` variables are used when the `TRACESPIDER_S3_*` ones are not set. Instance roles (IMDS, ECS, IRSA) are not supported; use access keys.
+- The keys need `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on the bucket.
+- Objects are gzip-compressed and stored under `artifacts/` and `replays/`. Artifact keys are hashes, so release and file names never appear in them.
+- Source maps uploaded before the bucket was set stay readable from the database or `TRACESPIDER_ARTIFACT_DIR`, and older replay recordings stay readable from the database.
+- Retention cleanup deletes the objects of expired replays before their database rows. If the bucket is unreachable, the rest of the cleanup still runs, the log reports the failure, and replays are tried again the next hour. A lifecycle rule that expires `replays/` a few days after `TRACESPIDER_RETENTION_DAYS` is a sensible safety net.
+- If you remove the bucket settings later, recordings and source maps in the bucket are no longer read, and cleanup no longer deletes them.
+- If an upload fails, the replay segment or source map upload answers `503` and the client retries; nothing points to a missing object.
+
+### Raw events in ClickHouse
+
+For high event volumes, set `TRACESPIDER_CLICKHOUSE_URL` to keep raw events in ClickHouse. Issues, counts, hourly charts, tags, alerts, and everything else stay in SQLite or Postgres, so the dashboard and API work as before. TraceSpider talks to the ClickHouse HTTP interface directly; no client library is installed.
+
+```bash
+export TRACESPIDER_CLICKHOUSE_URL='https://tracespider:password@clickhouse.internal:8443/tracespider'
+```
+
+- The URL holds the user, password, and database (`default` when the path is empty). On startup TraceSpider creates the database if it is missing and the `tracespider_events` table. The user needs `CREATE TABLE`, `INSERT`, `SELECT`, and `ALTER TABLE ... DROP PARTITION` on the database, and `CREATE DATABASE` only if the database does not exist yet.
+- Events are written in batches about once a second, because ClickHouse handles few large inserts much better than many small ones. Buffered events are already visible in the dashboard, the API, and duplicate checks.
+- If ClickHouse is unreachable, ingest, issues, counts, and alerts keep working, and up to 64 MB of raw events wait in memory and are written once it is back. Meanwhile issue pages show only the buffered events, and a retried event is recognized only while it is still buffered. Beyond that, the oldest buffered events are dropped and the log says how many. Events still in the buffer when the process is killed are lost; a normal shutdown writes them first.
+- Retention drops whole days: events are partitioned by the day they arrived, so they are kept for up to a day longer than `TRACESPIDER_RETENTION_DAYS`.
+- Events stored in the SQL database before ClickHouse was configured stay readable until retention removes them.
+- With several instances, a client retry that reaches another instance within a second of the original can be counted twice; ClickHouse still keeps one copy of the event.
+
+### Schema changes and upgrades
 
 Postgres tables are created automatically. Later schema changes run in version order through the `schema_migrations` table, and an advisory lock serializes migrations when several instances start at once. Back up the database before upgrading. When the grouping algorithm changes, existing issues keep receiving their events: the first matching event moves an issue to its new fingerprint, so an upgrade does not reopen every active error as a new issue.
 
@@ -552,6 +618,8 @@ Management endpoints accept a signed-in session cookie or an `Authorization: Bea
 - `GET /api/v1/auth/oidc/start`, `GET /api/v1/auth/oidc/callback`: OIDC single sign-on.
 - `POST /api/v1/auth/passkey/options|verify`: Passkey sign-in. `GET/POST /api/v1/auth/passkeys`, `POST /api/v1/auth/passkeys/options`, `DELETE /api/v1/auth/passkeys/:id`: Manage your own passkeys (session only).
 - `GET/PATCH /api/v1/instance/settings`, `POST /api/v1/instance/email/test`: Instance security policy (`require2fa`, `projectAccess`), email status, and test email (owner).
+- `GET /api/v1/instance/scim`, `POST/DELETE /api/v1/instance/scim/token`: SCIM status and base URL, and creating (shown once) or revoking the SCIM token (owner, session only).
+- `/scim/v2/Users`, `/scim/v2/Groups`, `/scim/v2/ServiceProviderConfig`, `/scim/v2/ResourceTypes`, `/scim/v2/Schemas`: SCIM 2.0 provisioning with `Authorization: Bearer tss_...`; see [SCIM provisioning](#scim-provisioning).
 - `POST /api/v1/:projectId/events`: A single event or `{events:[...]}` (up to 100), with the `X-TraceSpider-Key` header or `?public_key=`. The body may be `application/json` or JSON sent as `text/plain` (what `navigator.sendBeacon` uses), compressed with gzip, br, or deflate. All events of a request are written in one batch. If they cannot be stored, the response is `503` with `Retry-After`, and SDKs retry.
 - `POST /api/v1/:projectId/envelope`, `POST /api/:projectId/envelope/`: Sentry Envelope, authenticated with `X-Sentry-Auth` or the `?sentry_key=` query parameter that Sentry browser SDKs use; gzip, br, and deflate supported. Event and session items are ingested; attachments, transactions, replays, and client reports are skipped. See [Sentry SDKs](#sentry-sdks).
 - `POST /api/:projectId/store/`: A single Sentry event as JSON, for older Sentry SDKs, with the same authentication.
@@ -583,7 +651,7 @@ Webhook JSON requests carry `X-TraceSpider-Timestamp` and `X-TraceSpider-Signatu
 
 The design draws on proven features described in official documentation: [Sentry issue fingerprint grouping](https://docs.sentry.io/product/issues/issue-details/error-issues/), [Sentry breadcrumbs](https://docs.sentry.io/product/issues/issue-details/breadcrumbs/) and [source maps](https://docs.sentry.io/platforms/javascript/sourcemaps/), [Rollbar telemetry](https://docs.rollbar.com/docs/rollbarjs-telemetry) and [custom grouping](https://docs.rollbar.com/docs/custom-grouping), and [Bugsnag user impact](https://docs.bugsnag.com/platforms/javascript/automatically-captured-data/) and [error grouping](https://docs.bugsnag.com/product/error-grouping/).
 
-TraceSpider focuses on actionable errors and does not try to replace a full APM or logging platform. It stores raw event JSON (a sample of it for busy issues), hourly aggregate buckets, and a small set of indexed fields. Writes use 25 ms / 200-event micro-batches with pre-aggregation for hot issues. Each batch is written with a fixed number of multi-row statements however many issues it touches, and with Postgres each instance writes several batches in parallel. An ingest request is answered only after its events are committed, so an accepted event is not lost when an instance stops; a request that fails before that is retried by the SDK. Session replay, mobile dSYM/ProGuard, SAML single sign-on, OTLP Protobuf, issue comments, and manual issue merge/split are not in the current version. Redis/Kafka, ClickHouse, S3/R2, and Postgres partitioning are optional extensions for very large scale. They are not hidden dependencies of the default deployment, and TraceSpider makes no throughput promises it has not measured.
+TraceSpider focuses on actionable errors and does not try to replace a full APM or logging platform. It stores raw event JSON (a sample of it for busy issues), hourly aggregate buckets, and a small set of indexed fields. Writes use 25 ms / 200-event micro-batches with pre-aggregation for hot issues. Each batch is written with a fixed number of multi-row statements however many issues it touches, and with Postgres each instance writes several batches in parallel. An ingest request is answered only after its events are committed, so an accepted event is not lost when an instance stops; a request that fails before that is retried by the SDK. Mobile dSYM/ProGuard, SAML single sign-on, OTLP Protobuf, issue comments, and manual issue merge/split are not in the current version. S3-compatible object storage and ClickHouse are optional and off by default; Redis/Kafka and Postgres partitioning are not supported. None of them is a hidden dependency of the default deployment, and TraceSpider makes no throughput promises it has not measured.
 
 ## Development and verification
 
@@ -596,6 +664,11 @@ npm run bench   # Ingest throughput through the HTTP route, in process, on a tem
 
 # Run the server tests against Postgres; every test app gets its own schema in this database
 TRACESPIDER_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/tracespider_test npm run test --workspace @tracespider/server
+
+# Also run the object storage and event store tests against real services (each run uses its own prefix or database)
+TRACESPIDER_TEST_S3_BUCKET=tracespider TRACESPIDER_TEST_S3_ENDPOINT=http://localhost:9000 TRACESPIDER_TEST_S3_FORCE_PATH_STYLE=true \
+TRACESPIDER_TEST_S3_ACCESS_KEY_ID=... TRACESPIDER_TEST_S3_SECRET_ACCESS_KEY=... \
+TRACESPIDER_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123 npm run test --workspace @tracespider/server
 ```
 
-`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. SDK tests record pages in happy-dom and check masking, blocking, DOM changes, input, navigation, style rules, and that recordings are only sent after an error. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Replay tests rebuild recorded pages in the dashboard player after every kind of DOM change, check that the player never rebuilds script, event handlers, frames, or unsafe URLs, and cover replay uploads, limits, the AI log, the player frame's security headers, and retention. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, events and sessions sent by the Sentry SDK client from `@sentry/core`, the legacy Sentry store endpoint, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), and webhook secret encryption. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.
+`npm test` runs the core, SDK, CLI, and server tests (Node's built-in test runner); CI runs them on every push. Core and SDK tests cover redaction, grouping, delivery and backoff, duplicate limits, and trace context. SDK tests record pages in happy-dom and check masking, blocking, DOM changes, input, navigation, style rules, and that recordings are only sent after an error. CLI tests check that debug ID injection keeps every mapping exact, build real Rollup, Vite, webpack, and esbuild projects with the plugins, and cover file discovery, uploads, retries, and the command line; a server test uploads with the CLI and resolves events by debug ID and by release and path. Replay tests rebuild recorded pages in the dashboard player after every kind of DOM change, check that the player never rebuilds script, event handlers, frames, or unsafe URLs, and cover replay uploads, limits, the AI log, the player frame's security headers, and retention. Server ingest tests cover beacon bodies, batching, storage failures, Sentry envelopes, events and sessions sent by the Sentry SDK client from `@sentry/core`, the legacy Sentry store endpoint, OTLP logs, per-file source maps, issues from the previous grouping algorithm, sessions, spike alerts, event sampling, batches that span many issues, parallel batch writes, and retention cleanup. Issue tests cover user agent parsing, tags, the search syntax, facets, resolving in a release, conditional ignore, assignment, late events, and event paging. Alert tests cover rule validation, chat payload escaping and signing, frequency rules, channel tests, encrypted channel storage, and shared cooldowns. CI runs the server tests on SQLite and on Postgres. Server tests also cover setup, sign-in rate limiting, CSRF, two-factor authentication, invitations, roles, API token permissions, email alerts and password reset, OIDC (with a built-in mock identity provider), passkeys (with a software authenticator), SCIM provisioning with Okta- and Entra ID-style requests, and webhook secret encryption. Storage tests check request signing against the AWS Signature Version 4 examples, replay and source map storage in objects, failed uploads, and cleanup, and run raw events through an event store with batching, duplicate checks, outages, older SQL events, and retention; set the variables above to run them against a real bucket and ClickHouse server. Before a release, verify the full ingest → issue → AI log → regression flow, and verify the agent's isolated changes and no-change guard in a temporary Git repository. The Postgres adapter uses the same Store implementation; run the Postgres suite above before changing SQL.

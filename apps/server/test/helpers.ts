@@ -12,7 +12,8 @@ export const SECRET = 'test-secret-key-that-is-at-least-32-chars';
 export type App = FastifyInstance & { store: unknown };
 
 export async function newApp(options: Parameters<typeof buildApp>[0] = {}): Promise<App> {
-  return buildApp({ databaseUrl: await testDatabaseUrl(), secretKey: SECRET, logger: false, mailer: null, ...options }) as Promise<App>;
+  // Object and event stores are opt-in per test, so S3 or ClickHouse settings in the shell never reach the suite.
+  return buildApp({ databaseUrl: await testDatabaseUrl(), secretKey: SECRET, logger: false, mailer: null, objectStore: null, eventStore: null, ...options }) as Promise<App>;
 }
 
 /**

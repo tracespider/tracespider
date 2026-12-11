@@ -8,10 +8,11 @@ import { formatAiContext, REPLAY_EVENT_KINDS, sanitizeEvent, sanitizeUrl, type A
 import { aiContext } from './ai.js';
 import { deliver, parseRule, publicRule, ruleMatches, type AlertMessage, type AlertRule, type RuleTrigger } from './alert-rules.js';
 import { sendAlert, sendEmailAlert } from './alerts.js';
-import { DatabaseArtifactStore, LocalArtifactStore, type ArtifactStore } from './artifacts.js';
+import { DatabaseArtifactStore, FallbackArtifactStore, LocalArtifactStore, ObjectArtifactStore, type ArtifactStore } from './artifacts.js';
 import { SecretBox } from './auth/crypto.js';
 import { oidcConfigFromEnv, registerOidc, type OidcConfig } from './auth/oidc.js';
 import { registerPasskeys } from './auth/passkeys.js';
+import { registerScim } from './auth/scim.js';
 import { bootstrapAdmin, registerAuth, validEmail } from './auth/routes.js';
 import { AuthStore } from './auth/store.js';
 import { registerTeams } from './auth/teams.js';
@@ -23,11 +24,12 @@ import { createMailerFromEnv, type Mailer } from './mailer.js';
 import { registerMcp } from './mcp.js';
 import { parseOtlpLogs } from './otlp.js';
 import { RateLimiter } from './rate-limit.js';
+import type { ObjectStore } from './s3.js';
 import { SearchError } from './search.js';
 import { fromSentryEvent, parseSentryEnvelope } from './sentry.js';
 import { SourceMapSymbolicator } from './source-maps.js';
-import { createStore, type IngestResult, type Store } from './storage.js';
-import { REPLAY_LIMITS, type IssueChange } from './store.js';
+import { createStore, eventStoreFromEnv, objectStoreFromEnv, type IngestResult, type Store } from './storage.js';
+import { REPLAY_LIMITS, type EventStore, type IssueChange } from './store.js';
 import { enrichEvent } from './tags.js';
 import { parseEvent } from './validation.js';
 
@@ -59,6 +61,10 @@ export interface AppOptions {
   /** Replay segments accepted per project per minute; defaults to TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE (600). */
   replaySegmentsPerMinute?: number;
   artifactStore?: ArtifactStore;
+  /** Object storage for source maps and replay segments; defaults to TRACESPIDER_S3_* settings. Pass null to disable. */
+  objectStore?: ObjectStore | null;
+  /** Raw event storage outside the SQL database; defaults to TRACESPIDER_CLICKHOUSE_URL. Pass null to disable. */
+  eventStore?: EventStore | null;
   ingestFlushMs?: number;
   ingestBatchSize?: number;
   /** Ingest batches written in parallel; defaults to TRACESPIDER_INGEST_CONCURRENCY, or 4 with Postgres and 1 with SQLite. */
@@ -79,7 +85,13 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
   store.eventsPerIssueHour = nonNegative('TRACESPIDER_EVENTS_PER_ISSUE_HOUR', options.eventsPerIssueHour ?? process.env.TRACESPIDER_EVENTS_PER_ISSUE_HOUR, 100);
   const secrets = new SecretBox(secret.key);
   store.useSecretCodec(secrets);
+  const objectStore = options.objectStore === undefined ? objectStoreFromEnv() : options.objectStore ?? undefined;
+  if (objectStore) store.useObjectStore(objectStore);
+  const eventStore = options.eventStore === undefined ? eventStoreFromEnv(app.log) : options.eventStore ?? undefined;
+  if (eventStore) store.useEventStore(eventStore);
   await store.init();
+  if (objectStore) app.log.info(`Storing source maps and replays in ${objectStore.describe?.() ?? 'the object store'}`);
+  if (eventStore) app.log.info(`Storing raw events in ${eventStore.kind} (${eventStore.describe()})`);
   const encrypted = await store.encryptStoredSecrets();
   if (encrypted) app.log.info(`Encrypted stored secrets of ${encrypted} project(s) at rest`);
   app.store = store;
@@ -114,9 +126,11 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
   // Separate bucket: one session per page view would otherwise use up the error quota.
   const sessionLimiter = new RateLimiter(options.sessionsPerMinute ?? Number(process.env.TRACESPIDER_SESSIONS_PER_MINUTE ?? 6000));
   const replayLimiter = new RateLimiter(options.replaySegmentsPerMinute ?? Number(process.env.TRACESPIDER_REPLAY_SEGMENTS_PER_MINUTE ?? 600));
-  const artifacts = options.artifactStore ?? (store.db.kind === 'sqlite'
+  const builtinArtifacts = store.db.kind === 'sqlite'
     ? new LocalArtifactStore(process.env.TRACESPIDER_ARTIFACT_DIR ?? '.tracespider/artifacts')
-    : new DatabaseArtifactStore(store));
+    : new DatabaseArtifactStore(store);
+  // Artifacts uploaded before object storage was configured stay readable from the built-in store.
+  const artifacts = options.artifactStore ?? (objectStore ? new FallbackArtifactStore(new ObjectArtifactStore(objectStore), builtinArtifacts) : builtinArtifacts);
   const symbolicator = new SourceMapSymbolicator(artifacts, store);
   const hasFrequencyRules = async (projectId: string) => (await store.listAlertRules(projectId)).some((rule) => rule.enabled && rule.config.frequency);
   const ingestConcurrency = store.db.kind === 'sqlite' ? 1 : Math.max(1, nonNegative('TRACESPIDER_INGEST_CONCURRENCY', options.ingestConcurrency ?? process.env.TRACESPIDER_INGEST_CONCURRENCY, 4));
@@ -604,7 +618,12 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     let parsed: { debug_id?: string; debugId?: string };
     try { parsed = JSON.parse(content); } catch { return reply.code(400).send({ error: 'Artifact content must be a valid source map JSON string' }); }
     const debugId = parsed.debug_id ?? parsed.debugId;
-    await artifacts.put(current.id, release, name, content, debugId);
+    try {
+      await artifacts.put(current.id, release, name, content, debugId);
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(503).header('retry-after', '10').send({ error: 'Artifact storage is unavailable. Try the upload again.' });
+    }
     return reply.code(201).send({ ok: true, release, name, debugId });
   };
   const artifactGuard = auth.require('artifact:write');
@@ -736,6 +755,7 @@ export async function buildApp(options: AppOptions = {}): Promise<TraceSpiderApp
     return { ok: true, run: finished };
   });
 
+  registerScim(app, { auth, authStore, publicUrl });
   registerMcp(app, store, auth, agentAvailable);
   await app.register(fastifyStatic, { root: fileURLToPath(new URL('../public', import.meta.url)), prefix: '/' });
   app.setNotFoundHandler(async (request, reply) => {

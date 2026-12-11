@@ -690,7 +690,7 @@ async function showMembers() {
   showView('members');
   const me = state.session.user;
   const isOwner = me.role === 'owner';
-  const [users, invites, settings, teamData] = await Promise.all([json('/users'), json('/invites'), isOwner ? json('/instance/settings') : Promise.resolve(null), json('/teams')]);
+  const [users, invites, settings, teamData, scim] = await Promise.all([json('/users'), json('/invites'), isOwner ? json('/instance/settings') : Promise.resolve(null), json('/teams'), isOwner ? json('/instance/scim') : Promise.resolve(null)]);
   const { teams, projectAccess } = teamData;
   const teamSlugs = (ids) => ids.map((id) => `#${teams.find((team) => team.id === id)?.slug || 'deleted team'}`).join(', ');
   const userTeams = (user) => teams.filter((team) => team.members.some((member) => member.id === user.id));
@@ -698,11 +698,11 @@ async function showMembers() {
   const editable = (user) => user.id !== me.id && (isOwner || user.role !== 'owner');
   $('#members-view').innerHTML = `<div class="setup-grid">
   <section class="card"><h3>Invite member</h3><form id="invite-create" class="stack-form"><label>Email<input name="email" type="email" required></label><label>Role<select name="role">${roleOptions('member')}</select></label>${teams.length ? `<fieldset><legend>Teams (optional)</legend>${teams.map((team) => `<label class="check"><input type="checkbox" name="team" value="${esc(team.id)}"> ${esc(team.name)} <code>#${esc(team.slug)}</code></label>`).join('')}</fieldset>` : ''}${state.session.passwordReset ? '<label class="check"><input type="checkbox" name="sendEmail" checked> Send invitation email</label>' : ''}<button>Invite</button></form><p class="issue-meta">Invitation links are valid for 7 days and can be used once.${state.session.passwordReset ? '' : ' Email is not configured on the server, so send the link through a trusted channel.'}</p><div id="invite-created"></div></section>
-  ${settings ? `<section class="card"><h3>Security policy</h3><label class="check"><input type="checkbox" id="require-2fa" ${settings.require2fa ? 'checked' : ''}> Require two-factor authentication for all members</label><p class="issue-meta">When enabled, members who sign in with a password must set up two-factor authentication before continuing. Turn it on for your own account first.</p><label class="field">Project access<select id="project-access"><option value="open" ${settings.projectAccess === 'open' ? 'selected' : ''}>Everyone sees every project</option><option value="teams" ${settings.projectAccess === 'teams' ? 'selected' : ''}>Members and viewers see only their teams' projects</option></select></label><p class="issue-meta">Owners and admins always see every project. With access limited to teams, projects without a team are visible only to them, and API tokens shrink to what their owner can see.</p><h3 class="subhead">Email</h3><p class="issue-meta">${settings.email.configured ? (settings.email.links ? 'SMTP is configured. Email alerts, password reset, and invitation emails are available.' : 'SMTP is configured, but TRACESPIDER_PUBLIC_URL is not set, so password reset and invitation emails are unavailable.') : 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM to send email alerts, password reset emails, and invitations.'}</p>${settings.email.configured ? '<button class="secondary" id="email-test">Send me a test email</button>' : ''}</section>` : ''}
+  ${settings ? `<section class="card"><h3>Security policy</h3><label class="check"><input type="checkbox" id="require-2fa" ${settings.require2fa ? 'checked' : ''}> Require two-factor authentication for all members</label><p class="issue-meta">When enabled, members who sign in with a password must set up two-factor authentication before continuing. Turn it on for your own account first.</p><label class="field">Project access<select id="project-access"><option value="open" ${settings.projectAccess === 'open' ? 'selected' : ''}>Everyone sees every project</option><option value="teams" ${settings.projectAccess === 'teams' ? 'selected' : ''}>Members and viewers see only their teams' projects</option></select></label><p class="issue-meta">Owners and admins always see every project. With access limited to teams, projects without a team are visible only to them, and API tokens shrink to what their owner can see.</p><h3 class="subhead">Email</h3><p class="issue-meta">${settings.email.configured ? (settings.email.links ? 'SMTP is configured. Email alerts, password reset, and invitation emails are available.' : 'SMTP is configured, but TRACESPIDER_PUBLIC_URL is not set, so password reset and invitation emails are unavailable.') : 'SMTP is not configured. Set TRACESPIDER_SMTP_HOST and TRACESPIDER_SMTP_FROM to send email alerts, password reset emails, and invitations.'}</p>${settings.email.configured ? '<button class="secondary" id="email-test">Send me a test email</button>' : ''}${scim ? scimSection(scim) : ''}</section>` : ''}
   <section class="card wide" id="teams-card"><h3>Teams</h3><p class="issue-meta">${projectAccess === 'teams' ? 'Members and viewers see only the projects of their teams.' : `Everyone sees every project. Teams can still be assigned issues and receive email alerts.${isOwner ? ' Limit project access to teams under Security policy.' : ''}`}</p>
   <form id="team-create" class="inline-form"><input name="name" required maxlength="100" placeholder="New team, e.g. Checkout" aria-label="Team name"><button>Create team</button></form>
   ${teams.length ? `<div class="list">${teams.map((team) => teamRow(team, users.users)).join('')}</div>` : '<p class="issue-meta">No teams yet.</p>'}</section>
-  <section class="card wide"><h3>Members</h3><div class="list">${users.users.map((user) => `<div class="list-row"><div><strong>${esc(user.name)}</strong> ${user.id === me.id ? '<span class="tag">You</span>' : ''}${user.disabled ? '<span class="tag">Disabled</span>' : ''}<span class="issue-meta">${esc(user.email)} · ${user.twoFactorEnabled ? 'Two-factor on' : 'Two-factor off'}${userTeams(user).length ? ` · ${esc(userTeams(user).map((team) => `#${team.slug}`).join(', '))}` : ''}</span></div>${editable(user) ? `<div class="row-actions"><select data-role="${esc(user.id)}">${roleOptions(user.role)}</select>${user.twoFactorEnabled ? `<button class="secondary" data-reset2fa="${esc(user.id)}">Reset two-factor</button>` : ''}<button class="secondary ${user.disabled ? '' : 'danger'}" data-disable="${esc(user.id)}" data-disabled="${user.disabled}">${user.disabled ? 'Enable' : 'Disable'}</button></div>` : `<span class="issue-meta">${esc(ROLE_LABELS[user.role])}</span>`}</div>`).join('')}</div></section>
+  <section class="card wide"><h3>Members</h3><div class="list">${users.users.map((user) => `<div class="list-row"><div><strong>${esc(user.name)}</strong> ${user.id === me.id ? '<span class="tag">You</span>' : ''}${user.disabled ? '<span class="tag">Disabled</span>' : ''}${user.provisioned ? '<span class="tag" title="Managed by your identity provider through SCIM">SCIM</span>' : ''}<span class="issue-meta">${esc(user.email)} · ${user.twoFactorEnabled ? 'Two-factor on' : 'Two-factor off'}${userTeams(user).length ? ` · ${esc(userTeams(user).map((team) => `#${team.slug}`).join(', '))}` : ''}</span></div>${editable(user) ? `<div class="row-actions"><select data-role="${esc(user.id)}">${roleOptions(user.role)}</select>${user.twoFactorEnabled ? `<button class="secondary" data-reset2fa="${esc(user.id)}">Reset two-factor</button>` : ''}<button class="secondary ${user.disabled ? '' : 'danger'}" data-disable="${esc(user.id)}" data-disabled="${user.disabled}">${user.disabled ? 'Enable' : 'Disable'}</button></div>` : `<span class="issue-meta">${esc(ROLE_LABELS[user.role])}</span>`}</div>`).join('')}</div></section>
   <section class="card wide"><h3>Pending invitations</h3>${invites.invites.length ? `<div class="list">${invites.invites.map((invite) => `<div class="list-row"><div><strong>${esc(invite.email)}</strong><span class="issue-meta">${esc(ROLE_LABELS[invite.role])}${invite.teamIds?.length ? ` · ${esc(teamSlugs(invite.teamIds))}` : ''} · Expires ${time(invite.expiresAt)}</span></div><button class="secondary danger" data-revoke-invite="${esc(invite.id)}">Revoke</button></div>`).join('')}</div>` : '<p class="issue-meta">No pending invitations.</p>'}</section></div>`;
 
   $('#invite-create').onsubmit = async (event) => {
@@ -740,10 +740,32 @@ async function showMembers() {
     showMembers();
   };
   bindTeams();
+  if ($('#scim-token')) $('#scim-token').onclick = async () => {
+    if (scim.enabled && !await ask({ title: 'Replace SCIM token', text: 'The current token stops working now. Provisioning pauses until you paste the new token into your identity provider.', submit: 'Replace' })) return;
+    try {
+      const result = await send('/instance/scim/token', 'POST', {});
+      await showMembers();
+      $('#scim-created').innerHTML = `<div class="notice"><strong>Paste this token into your identity provider now. You will not be able to see it again:</strong><pre class="code">${esc(result.token)}</pre><button class="secondary" id="copy-scim">Copy</button></div>`;
+      $('#copy-scim').onclick = async () => { await navigator.clipboard.writeText(result.token); toast('Copied'); };
+    } catch (error) { toast(error.message); }
+  };
+  if ($('#scim-revoke')) $('#scim-revoke').onclick = async () => {
+    if (!await ask({ title: 'Turn off SCIM provisioning', text: 'Your identity provider can no longer create or change accounts and teams. Existing accounts and teams stay as they are.', submit: 'Turn off' })) return;
+    try { await send('/instance/scim/token', 'DELETE'); toast('SCIM provisioning is off'); } catch (error) { toast(error.message); }
+    showMembers();
+  };
   if ($('#require-2fa')) $('#require-2fa').onchange = async (event) => {
     try { await send('/instance/settings', 'PATCH', { require2fa: event.target.checked }); toast(event.target.checked ? 'Two-factor authentication is now required for all members' : 'Two-factor authentication is no longer required'); }
     catch (error) { event.target.checked = !event.target.checked; toast(error.message); }
   };
+}
+
+function scimSection(scim) {
+  const status = scim.enabled
+    ? `On since ${esc(time(scim.createdAt))}. Your identity provider creates, updates, and deactivates accounts, and manages teams as groups.`
+    : 'Let an identity provider such as Okta or Microsoft Entra ID create, update, and deactivate accounts, and manage teams as groups.';
+  return `<h3 class="subhead">SCIM provisioning</h3><p class="issue-meta">${status}</p><p class="issue-meta">Base URL</p><pre class="code">${esc(scim.baseUrl)}</pre>
+    <div class="row-actions"><button class="secondary" id="scim-token">${scim.enabled ? 'Replace token' : 'Create token'}</button>${scim.enabled ? '<button class="secondary danger" id="scim-revoke">Turn off</button>' : ''}</div><div id="scim-created"></div>`;
 }
 
 function teamRow(team, users) {

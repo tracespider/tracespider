@@ -193,6 +193,16 @@ const migrations: Migration[] = [
       'ALTER TABLE invites ADD COLUMN team_ids TEXT',
     ],
   },
+  {
+    id: 13,
+    name: 'scim',
+    // Identifiers that a SCIM identity provider uses for accounts and groups (teams).
+    statements: [
+      'ALTER TABLE users ADD COLUMN scim_external_id TEXT',
+      'ALTER TABLE users ADD COLUMN scim_user_name TEXT',
+      'ALTER TABLE teams ADD COLUMN scim_external_id TEXT',
+    ],
+  },
 ];
 
 export async function migrate(db: DbAdapter): Promise<void> {

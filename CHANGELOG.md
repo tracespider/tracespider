@@ -55,6 +55,9 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - Issues can be assigned to a team (`"assignee": "team:<id>"`), and searched with `assigned:#team-slug` and `assigned:my_teams`.
 - Email alert channels can send to the active members of teams.
 - `TRACESPIDER_OIDC_TEAM_MAP` syncs team memberships from identity provider groups at every single sign-on.
+- SCIM 2.0 provisioning at `/scim/v2`: identity providers such as Okta and Microsoft Entra ID can create, update, deactivate, and delete accounts, and manage teams as groups. Owners create and revoke the SCIM token under **Members and teams → Security policy**, provisioned accounts are marked **SCIM**, and every change is recorded in the audit log.
+- Optional S3-compatible object storage for source maps and session replay recordings, set with `TRACESPIDER_S3_BUCKET` and related settings. It works with AWS S3, Cloudflare R2, MinIO, and other S3-compatible services, and source maps and recordings stored earlier stay readable.
+- Optional ClickHouse storage for raw events, set with `TRACESPIDER_CLICKHOUSE_URL`. Issues, counts, and alerts stay in SQLite or Postgres, events are written in batches, ingest keeps working while ClickHouse is unreachable, and events stored earlier in the database stay readable until retention removes them.
 - Sentry SDKs can report to TraceSpider by changing only the DSN. Each project gets a numeric ID for the Sentry DSN, which the Setup page shows and project creation returns as `sentryDsn`. Sentry sessions count toward the crash-free session rate, older Sentry SDKs can post to `/api/:projectId/store/`, and rate-limited responses tell Sentry SDKs to pause.
 
 ### Changed
@@ -66,6 +69,7 @@ Every code commit should record its user-facing changes under `[Unreleased]`. On
 - `GET /api/v1/assignees` also returns teams, and with `projectId` lists only the accounts and teams that can open that project. Issues can only be assigned to accounts that can open their project.
 - `is:assigned` and `is:unassigned` count team assignments, and API tokens can only be limited to projects their creator can see.
 - Email alert channels need recipients, teams, or both, instead of at least one recipient.
+- Source map uploads answer `503` with `Retry-After` when artifact storage is unavailable, instead of `500`.
 
 - Ingest writes each batch with a fixed number of multi-row statements, however many issues it touches, so batches with many different errors are stored several times faster on Postgres. With Postgres, each instance now writes up to `TRACESPIDER_INGEST_CONCURRENCY` (default 4) batches in parallel. The health endpoint's `ingestPending` now also counts events that are being written.
 - The dashboard, documentation, and all other user-facing text are now in English.

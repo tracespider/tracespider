@@ -709,7 +709,7 @@ export function validateAccount(input: { email?: unknown; name?: unknown; passwo
 }
 
 function publicUser(user: UserRecord) {
-  return { id: user.id, email: user.email, name: user.name, role: user.role, twoFactorEnabled: Boolean(user.totp_enabled_at), hasPassword: Boolean(user.password_hash), disabled: Boolean(user.disabled_at), createdAt: user.created_at };
+  return { id: user.id, email: user.email, name: user.name, role: user.role, twoFactorEnabled: Boolean(user.totp_enabled_at), hasPassword: Boolean(user.password_hash), disabled: Boolean(user.disabled_at), provisioned: Boolean(user.scim_external_id || user.scim_user_name), createdAt: user.created_at };
 }
 function publicInvite(invite: InviteRecord) {
   return { id: invite.id, email: invite.email, role: invite.role, teamIds: invite.team_ids, createdAt: invite.created_at, expiresAt: invite.expires_at };

@@ -3,6 +3,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { culprit, fingerprintEvent, issueTitle, legacyFingerprintEvent, summarizeReplay, uuidV7, type AgentRun, type AiContextExtras, type AiFixAttempt, type AiIntroducedContext, type AiReplayContext, type Issue, type IssueFilters, type Project, type ReplayEvent, type StoredEvent, type TraceSpiderEvent } from '@tracespider/core';
 import type { AlertChannel, AlertRule, AlertRuleConfig } from './alert-rules.js';
 import { migrate } from './migrations.js';
+import type { ObjectStore } from './s3.js';
 import { likePattern, parseIssueQuery } from './search.js';
 import { eventTags } from './tags.js';
 
@@ -27,6 +28,28 @@ export interface IngestResult {
   stored: boolean;
 }
 
+/** One stored event, as written to the event store. */
+export interface EventRow {
+  id: string; project_id: string; issue_id: string; timestamp: string; received_at: string; level: string;
+  release: string | null; environment: string; trace_id: string | null; raw_json: string;
+}
+/** Raw events outside the SQL database (ClickHouse). Issues, counts, and alerts always stay in SQL. */
+export interface EventStore {
+  readonly kind: string;
+  describe(): string;
+  init(): Promise<void>;
+  close(): Promise<void>;
+  /** Queues events for writing; they are readable right away. */
+  add(rows: EventRow[]): void;
+  flush(): Promise<void>;
+  /** Issue IDs of events that are already stored, by event ID. */
+  existing(projectId: string, ids: string[]): Promise<Map<string, string>>;
+  list(projectId: string, issueId: string, limit: number, before?: string): Promise<StoredEvent[]>;
+  get(projectId: string, issueId: string, eventId: string): Promise<StoredEvent | null>;
+  trace(projectId: string, traceId: string, excludeId: string, limit: number): Promise<StoredEvent[]>;
+  prune(before: string): Promise<number>;
+}
+
 interface ProjectCacheEntry { value: Project | null; expires: number }
 export interface SecretCodec { encrypt(value: string): string; decrypt(value: string): string }
 type StoredWebhook = NonNullable<Project['settings']['alertWebhook']> & { secretEncrypted?: string };
@@ -45,7 +68,16 @@ export class Store {
    * while recent samples keep arriving. Every event is still counted.
    */
   eventsPerIssueHour = 100;
+  private events?: EventStore;
+  /** Whether the SQL events table may still hold rows from before the event store was configured. */
+  private legacyEvents = false;
+  private objects?: ObjectStore;
   constructor(readonly db: DbAdapter) {}
+
+  /** Keeps raw events in `events` (ClickHouse) instead of the SQL events table. Call before init(). */
+  useEventStore(events: EventStore) { this.events = events; }
+  /** Keeps replay segment content in `objects` (S3); the database keeps their metadata. */
+  useObjectStore(objects: ObjectStore) { this.objects = objects; }
 
   /** Encrypts project secrets (alert webhook signing secrets, GitHub tokens) before they are written to the database. */
   useSecretCodec(codec: SecretCodec) { this.codec = codec; this.projectCache.clear(); }
@@ -95,8 +127,15 @@ export class Store {
     }
     return project;
   }
-  async init() { await this.db.init(); await migrate(this.db); }
-  close() { return this.db.close(); }
+  async init() {
+    await this.db.init();
+    await migrate(this.db);
+    if (this.events) {
+      await this.events.init();
+      this.legacyEvents = (await this.db.query('SELECT id FROM events LIMIT 1')).length > 0;
+    }
+  }
+  async close() { await this.events?.close(); await this.db.close(); }
 
   async createProject(name: string, settings: Project['settings'] = {}): Promise<Project> {
     const project: Project = { id: uuidV7(), name, public_key: randomUUID().replaceAll('-', ''), created_at: new Date().toISOString(), settings };
@@ -176,12 +215,28 @@ export class Store {
     const receivedAt = new Date().toISOString();
     // Postgres: lock issue rows when reading them, so the reopen decision sees the status that the update changes.
     const forUpdate = this.db.kind === 'postgres' ? ' FOR UPDATE' : '';
-    return this.db.transaction(async () => {
+    const eventIds = [...new Set(events.map((event) => event.event_id))];
+    // The event store is asked outside the transaction, so no database lock is held during the network round trip.
+    const known = this.events ? await this.events.existing(projectId, eventIds) : undefined;
+    const stored: EventRow[] = [];
+    const results = await this.db.transaction(async () => {
       const results: IngestResult[] = new Array(events.length);
+      stored.length = 0;
       const duplicates = new Map<string, string>();
-      for (const chunk of chunks([...new Set(events.map((event) => event.event_id))], 500)) {
-        const rows = await this.db.query<{ id: string; issue_id: string }>(`SELECT id,issue_id FROM events WHERE project_id=? AND id IN (${marks(chunk.length)})`, [projectId, ...chunk]);
-        for (const row of rows) duplicates.set(row.id, row.issue_id);
+      if (known) {
+        // Events whose issue no longer exists, after the SQL database was restored from an older backup for example, count as new.
+        const issueIds = [...new Set(known.values())];
+        const live = new Set<string>();
+        for (const chunk of chunks(issueIds, 500)) {
+          for (const row of await this.db.query<{ id: string }>(`SELECT id FROM issues WHERE id IN (${marks(chunk.length)})`, chunk)) live.add(text(row.id));
+        }
+        for (const [id, issueId] of known) if (live.has(issueId)) duplicates.set(id, issueId);
+      }
+      if (this.legacyEvents || !this.events) {
+        for (const chunk of chunks(eventIds, 500)) {
+          const rows = await this.db.query<{ id: string; issue_id: string }>(`SELECT id,issue_id FROM events WHERE project_id=? AND id IN (${marks(chunk.length)})`, [projectId, ...chunk]);
+          for (const row of rows) duplicates.set(row.id, row.issue_id);
+        }
       }
       const groupMap = new Map<string, IngestGroup>();
       // An event ID sent twice in one batch (a beacon and a retry, for example) is stored once.
@@ -297,7 +352,6 @@ export class Store {
         for (const row of rows) updated.set(text(row.id), issueFrom(row));
       }
 
-      const stored: unknown[][] = [];
       const sessions = new Map<string, TraceSpiderEvent>();
       const hourly = new Map<string, { issueId: string; bucket: string; count: number }>();
       const tagCounts = new Map<string, TagCount>();
@@ -306,7 +360,7 @@ export class Store {
         let countBefore = issue.event_count - group.items.length;
         for (const [position, { event, index }] of group.items.entries()) {
           if (group.keep[position]) {
-            stored.push([event.event_id, projectId, group.issueId, event.timestamp, receivedAt, event.level, event.release ?? null, event.environment, event.trace_id ?? null, JSON.stringify(event)]);
+            stored.push({ id: event.event_id, project_id: projectId, issue_id: group.issueId, timestamp: event.timestamp, received_at: receivedAt, level: event.level, release: event.release ?? null, environment: event.environment, trace_id: event.trace_id ?? null, raw_json: JSON.stringify(event) });
           }
           if (event.level === 'fatal' && event.session_id && event.release && !sessions.has(event.session_id)) sessions.set(event.session_id, event);
           const bucket = event.timestamp.slice(0, 13);
@@ -319,8 +373,11 @@ export class Store {
         }
         collectTags(tagCounts, group.issueId, group.items.map(({ event }) => event));
       }
-      for (const chunk of chunks(stored, 100)) {
-        await this.db.query(`INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES ${rowMarks(chunk.length, 10)}`, chunk.flat());
+      if (!this.events) {
+        for (const chunk of chunks(stored, 100)) {
+          await this.db.query(`INSERT INTO events (id,project_id,issue_id,timestamp,received_at,level,release,environment,trace_id,raw_json) VALUES ${rowMarks(chunk.length, 10)}`,
+            chunk.flatMap((row) => [row.id, row.project_id, row.issue_id, row.timestamp, row.received_at, row.level, row.release, row.environment, row.trace_id, row.raw_json]));
+        }
       }
       for (const chunk of chunks([...sessions.values()].sort((a, b) => compare(a.session_id!, b.session_id!)), 300)) {
         await this.db.query(`INSERT INTO sessions (project_id,session_id,release,environment,started_at,status) VALUES ${chunk.map(() => "(?,?,?,?,?,'crashed')").join(',')} ON CONFLICT(project_id,session_id) DO UPDATE SET status='crashed'`,
@@ -343,6 +400,9 @@ export class Store {
       }
       return results;
     });
+    // Only committed batches reach the event store, so it never holds events of issues that were rolled back.
+    if (this.events && stored.length) this.events.add(stored);
+    return results;
   }
 
   /** Issues created before the current grouping algorithm keep receiving their events: move them to the new fingerprint. */
@@ -537,18 +597,41 @@ export class Store {
 
   /** Stored events of an issue, newest first; `before` (an ISO time) pages back. */
   async listEvents(projectId: string, issueId: string, limit = 20, before?: string): Promise<StoredEvent[]> {
+    limit = Math.max(1, Math.min(limit, 128));
+    before = before ? new Date(before).toISOString() : undefined;
+    if (!this.events) return this.listSqlEvents(projectId, issueId, limit, before);
+    const [recent, legacy] = await Promise.all([this.events.list(projectId, issueId, limit, before), this.legacyEvents ? this.listSqlEvents(projectId, issueId, limit, before) : []]);
+    return legacy.length ? newestEvents([...recent, ...legacy], limit) : recent;
+  }
+
+  private async listSqlEvents(projectId: string, issueId: string, limit: number, before?: string): Promise<StoredEvent[]> {
     const rows = before
-      ? await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? AND timestamp<? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, new Date(before).toISOString(), Math.max(1, Math.min(limit, 128))])
-      : await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, Math.max(1, Math.min(limit, 128))]);
+      ? await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? AND timestamp<? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, before, limit])
+      : await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? ORDER BY timestamp DESC LIMIT ?', [projectId, issueId, limit]);
     return rows.map(eventFrom);
   }
 
   async getEvent(projectId: string, issueId: string, eventId: string): Promise<StoredEvent | null> {
+    if (this.events) {
+      const event = await this.events.get(projectId, issueId, eventId);
+      if (event || !this.legacyEvents) return event;
+    }
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND issue_id=? AND id=?', [projectId, issueId, eventId]);
     return rows[0] ? eventFrom(rows[0]) : null;
   }
 
   async getTraceEvents(projectId: string, traceId: string, excludeId?: string): Promise<StoredEvent[]> {
+    if (this.events) {
+      const events = await this.events.trace(projectId, traceId, excludeId ?? '', 10);
+      if (!this.legacyEvents) return events;
+      const legacy = await this.getSqlTraceEvents(projectId, traceId, excludeId);
+      const seen = new Set(events.map((event) => event.event_id));
+      return [...events, ...legacy.filter((event) => !seen.has(event.event_id))].sort((a, b) => compare(a.timestamp, b.timestamp)).slice(0, 10);
+    }
+    return this.getSqlTraceEvents(projectId, traceId, excludeId);
+  }
+
+  private async getSqlTraceEvents(projectId: string, traceId: string, excludeId?: string): Promise<StoredEvent[]> {
     const rows = await this.db.query<Record<string, unknown>>('SELECT * FROM events WHERE project_id=? AND trace_id=? AND id!=? ORDER BY timestamp LIMIT 10', [projectId, traceId, excludeId ?? '']);
     return rows.map(eventFrom);
   }
@@ -577,7 +660,9 @@ export class Store {
    */
   async putReplaySegment(projectId: string, replayId: string, segment: number, events: ReplayEvent[]): Promise<'stored' | 'duplicate' | 'full'> {
     const json = JSON.stringify(events);
-    const content = gzipSync(json).toString('base64');
+    const compressed = gzipSync(json);
+    // With an object store, the row's content stays empty and the segment goes to the object store once the row exists.
+    const content = this.objects ? '' : compressed.toString('base64');
     const bytes = Buffer.byteLength(json);
     let start = Infinity; let end = -Infinity; let url: string | null = null;
     for (const event of events) {
@@ -587,8 +672,9 @@ export class Store {
     const now = new Date().toISOString();
     const startedAt = new Date(Number.isFinite(start) ? start : Date.now()).toISOString();
     const endedAt = new Date(Number.isFinite(end) ? end : Date.now()).toISOString();
+    let result: 'stored' | 'duplicate' | 'full';
     try {
-      return await this.db.transaction(async () => {
+      result = await this.db.transaction(async () => {
         await this.db.query('INSERT INTO replays (project_id,id,started_at,ended_at,updated_at,url,segments,bytes) VALUES (?,?,?,?,?,?,0,0) ON CONFLICT(project_id,id) DO NOTHING',
           [projectId, replayId, startedAt, endedAt, now, url]);
         const inserted = await this.db.query('INSERT INTO replay_segments (project_id,replay_id,segment,created_at,bytes,content) VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,replay_id,segment) DO NOTHING RETURNING segment',
@@ -605,16 +691,38 @@ export class Store {
       if (error instanceof ReplayFullError) return 'full';
       throw error;
     }
+    if (result === 'stored' && this.objects) {
+      try {
+        await this.objects.put(replaySegmentKey(projectId, replayId, segment), compressed, 'application/gzip');
+      } catch (error) {
+        // Undo the row so the client's retry stores the segment again.
+        await this.db.transaction(async () => {
+          const removed = await this.db.query('DELETE FROM replay_segments WHERE project_id=? AND replay_id=? AND segment=? RETURNING bytes', [projectId, replayId, segment]);
+          if (removed.length) await this.db.query('UPDATE replays SET segments=segments-1,bytes=bytes-? WHERE project_id=? AND id=?', [bytes, projectId, replayId]);
+        });
+        throw error;
+      }
+    }
+    return result;
   }
 
   async getReplay(projectId: string, replayId: string): Promise<{ replay: ReplayInfo; events: ReplayEvent[] } | null> {
     const [rows, segments] = await Promise.all([
       this.db.query<Record<string, unknown>>('SELECT id,started_at,ended_at,url,segments,bytes FROM replays WHERE project_id=? AND id=?', [projectId, replayId]),
-      this.db.query<{ content: string }>('SELECT content FROM replay_segments WHERE project_id=? AND replay_id=? ORDER BY segment', [projectId, replayId]),
+      this.db.query<{ segment: number; content: string }>('SELECT segment,content FROM replay_segments WHERE project_id=? AND replay_id=? ORDER BY segment', [projectId, replayId]),
     ]);
     const row = rows[0];
     if (!row) return null;
-    const events = segments.flatMap((item) => JSON.parse(gunzipSync(Buffer.from(item.content, 'base64')).toString('utf8')) as ReplayEvent[]);
+    const bodies: Array<Buffer | null> = segments.map((item) => item.content ? Buffer.from(item.content, 'base64') : null);
+    const objects = this.objects;
+    if (objects) {
+      const missing = segments.flatMap((item, index) => item.content ? [] : [index]);
+      for (let start = 0; start < missing.length; start += 8) {
+        await Promise.all(missing.slice(start, start + 8).map(async (index) => { bodies[index] = await objects.get(replaySegmentKey(projectId, replayId, Number(segments[index].segment))); }));
+      }
+    }
+    // A segment whose object is missing (its upload is still in progress, or was lost) is skipped.
+    const events = bodies.flatMap((body) => body ? JSON.parse(gunzipSync(body).toString('utf8')) as ReplayEvent[] : []);
     events.sort((a, b) => a.t - b.t);
     return {
       replay: { id: text(row.id), started_at: text(row.started_at), ended_at: text(row.ended_at), url: row.url == null ? null : text(row.url), segments: Number(row.segments), bytes: Number(row.bytes) },
@@ -840,15 +948,39 @@ export class Store {
     await this.deleteInBatches('DELETE FROM issue_minute_stats WHERE (issue_id,minute_bucket) IN (SELECT issue_id,minute_bucket FROM issue_minute_stats WHERE minute_bucket<? LIMIT 2000) RETURNING issue_id', [new Date(Date.now() - 25 * 3600_000).toISOString().slice(0, 16)]);
     await this.deleteInBatches('DELETE FROM alert_state WHERE alert_key IN (SELECT alert_key FROM alert_state WHERE until<? LIMIT 2000) RETURNING alert_key', [new Date().toISOString()]);
     result.events = await this.deleteInBatches('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp<? ORDER BY timestamp LIMIT 2000) RETURNING id', [eventsBefore]);
+    // An unreachable event or object store doesn't stop the rest of the cleanup; the error is reported at the end.
+    let failure: unknown;
+    if (this.events) {
+      try {
+        result.events += await this.events.prune(eventsBefore);
+        if (this.legacyEvents) this.legacyEvents = (await this.db.query('SELECT id FROM events LIMIT 1')).length > 0;
+      } catch (error) { failure ??= error; }
+    }
     // Replays follow event retention. Segments go first, in small batches, so no single statement deletes much data.
-    await this.deleteInBatches('DELETE FROM replay_segments WHERE (project_id,replay_id,segment) IN (SELECT project_id,replay_id,segment FROM replay_segments WHERE created_at<? LIMIT 2000) RETURNING segment', [eventsBefore]);
-    result.replays = await this.deleteInBatches('DELETE FROM replays WHERE (project_id,id) IN (SELECT project_id,id FROM replays WHERE updated_at<? LIMIT 2000) RETURNING id', [eventsBefore]);
+    // Objects are deleted before their rows: a failure leaves rows that the next run retries, never unreferenced objects.
+    let objectsDeleted = true;
+    if (this.objects) {
+      try {
+        for (;;) {
+          const rows = await this.db.query<{ project_id: string; replay_id: string; segment: number }>("SELECT project_id,replay_id,segment FROM replay_segments WHERE created_at<? AND content='' LIMIT 1000", [eventsBefore]);
+          if (!rows.length) break;
+          await this.objects.delete(rows.map((row) => replaySegmentKey(text(row.project_id), text(row.replay_id), Number(row.segment))));
+          await this.db.query(`DELETE FROM replay_segments WHERE (project_id,replay_id,segment) IN (VALUES ${rows.map(() => '(?,?,CAST(? AS INTEGER))').join(',')})`, rows.flatMap((row) => [row.project_id, row.replay_id, Number(row.segment)]));
+          if (rows.length < 1000) break;
+        }
+      } catch (error) { failure ??= error; objectsDeleted = false; }
+    }
+    if (objectsDeleted) {
+      await this.deleteInBatches('DELETE FROM replay_segments WHERE (project_id,replay_id,segment) IN (SELECT project_id,replay_id,segment FROM replay_segments WHERE created_at<? LIMIT 2000) RETURNING segment', [eventsBefore]);
+      result.replays = await this.deleteInBatches('DELETE FROM replays WHERE (project_id,id) IN (SELECT project_id,id FROM replays WHERE updated_at<? LIMIT 2000) RETURNING id', [eventsBefore]);
+    }
     for (const { id } of await this.db.query<{ id: string }>('SELECT id FROM projects')) {
       result.sessions += await this.deleteInBatches('DELETE FROM sessions WHERE project_id=? AND session_id IN (SELECT session_id FROM sessions WHERE project_id=? AND started_at<? LIMIT 2000) RETURNING session_id', [id, id, eventsBefore]);
       result.hourlyStats += await this.deleteInBatches('DELETE FROM issue_hourly_stats WHERE project_id=? AND (issue_id,hour_bucket) IN (SELECT issue_id,hour_bucket FROM issue_hourly_stats WHERE project_id=? AND hour_bucket<? LIMIT 2000) RETURNING hour_bucket', [id, id, statsBefore.slice(0, 13)]);
       result.issueTags += await this.deleteInBatches('DELETE FROM issue_tags WHERE (issue_id,tag_key,tag_value) IN (SELECT issue_id,tag_key,tag_value FROM issue_tags WHERE project_id=? AND last_seen<? LIMIT 2000) RETURNING tag_key', [id, statsBefore]);
       result.issueUsers += await this.deleteInBatches('DELETE FROM issue_users WHERE (issue_id,user_hash) IN (SELECT issue_id,user_hash FROM issue_users WHERE issue_id IN (SELECT id FROM issues WHERE project_id=? AND last_seen<?) LIMIT 2000) RETURNING user_hash', [id, statsBefore]);
     }
+    if (failure) throw new Error(`Retention cleanup finished without some raw events or replay recordings: ${failure instanceof Error ? failure.message : String(failure)}`);
     return result;
   }
 
@@ -1011,4 +1143,9 @@ function agentFrom(row: Record<string, unknown>): AgentRun {
   };
 }
 function text(value: unknown): string { return String(value); }
+function replaySegmentKey(projectId: string, replayId: string, segment: number): string { return `replays/${projectId}/${replayId}/${segment}.json.gz`; }
+function newestEvents(events: StoredEvent[], limit: number): StoredEvent[] {
+  const seen = new Set<string>();
+  return events.filter((event) => !seen.has(event.event_id) && Boolean(seen.add(event.event_id))).sort((a, b) => compare(b.timestamp, a.timestamp)).slice(0, limit);
+}
 function optional(value: unknown): string | undefined { return value == null ? undefined : String(value); }

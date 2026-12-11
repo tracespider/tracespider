@@ -6,11 +6,13 @@ export interface UserRecord {
   id: string; email: string; name: string; password_hash: string | null; role: Role;
   totp_secret: string | null; totp_pending_secret: string | null; totp_enabled_at: string | null; totp_last_step: number | null;
   disabled_at: string | null; created_at: string; updated_at: string;
+  /** Set for accounts managed by a SCIM identity provider. */
+  scim_external_id: string | null; scim_user_name: string | null;
 }
 export type SessionMethod = 'password' | 'oidc' | 'passkey';
 export interface SessionRecord { id: string; user_id: string; mfa_pending: boolean; method: SessionMethod; created_at: string; last_seen_at: string; expires_at: string }
 export interface InviteRecord { id: string; email: string; role: Role; team_ids: string[]; created_by: string | null; created_at: string; expires_at: string; accepted_at: string | null; revoked_at: string | null }
-export interface TeamRecord { id: string; slug: string; name: string; created_at: string; member_ids: string[]; project_ids: string[] }
+export interface TeamRecord { id: string; slug: string; name: string; created_at: string; member_ids: string[]; project_ids: string[]; scim_external_id: string | null }
 export interface ApiTokenRecord {
   id: string; user_id: string; name: string; token_prefix: string; scopes: Permission[]; project_ids: string[] | null;
   created_at: string; expires_at: string | null; last_used_at: string | null; revoked_at: string | null;
@@ -20,7 +22,7 @@ export interface PasskeyRecord { id: string; user_id: string; public_key: string
 export interface AuditEntry { id: string; actor_user_id: string | null; actor: string; action: string; target: string | null; ip: string | null; created_at: string; metadata: Record<string, unknown> | null }
 
 type Row = Record<string, unknown>;
-const USER_FIELDS = ['name', 'password_hash', 'role', 'totp_secret', 'totp_pending_secret', 'totp_enabled_at', 'totp_last_step', 'disabled_at'] as const;
+const USER_FIELDS = ['name', 'password_hash', 'role', 'totp_secret', 'totp_pending_secret', 'totp_enabled_at', 'totp_last_step', 'disabled_at', 'scim_external_id', 'scim_user_name'] as const;
 type UserUpdate = Partial<Pick<UserRecord, typeof USER_FIELDS[number]>>;
 
 export class AuthStore {
@@ -84,6 +86,30 @@ export class AuthStore {
       }
       await this.updateUser(id, update);
       return true;
+    });
+  }
+
+  /** Changes an account's email address; false when another account uses it. */
+  async changeUserEmail(id: string, email: string): Promise<boolean> {
+    return this.db.transaction(async () => {
+      if ((await this.db.query('SELECT id FROM users WHERE email=? AND id!=?', [email, id])).length) return false;
+      await this.db.query('UPDATE users SET email=?,updated_at=? WHERE id=?', [email, new Date().toISOString(), id]);
+      return true;
+    });
+  }
+
+  /** Deletes an account with its sessions, tokens, and memberships, unless it is the last active owner. */
+  async deleteUserKeepingOwner(id: string): Promise<'deleted' | 'missing' | 'last_owner'> {
+    return this.db.transaction(async () => {
+      await this.lock();
+      const user = await this.getUser(id);
+      if (!user) return 'missing';
+      if (user.role === 'owner' && !user.disabled_at) {
+        const rows = await this.db.query<{ count: number }>(`SELECT COUNT(*) count FROM users WHERE role='owner' AND disabled_at IS NULL AND id!=?`, [id]);
+        if (!Number(rows[0]?.count ?? 0)) return 'last_owner';
+      }
+      await this.db.query('DELETE FROM users WHERE id=?', [id]);
+      return 'deleted';
     });
   }
 
@@ -196,7 +222,7 @@ export class AuthStore {
       this.db.query<{ team_id: string; project_id: string }>('SELECT team_id,project_id FROM project_teams ORDER BY created_at'),
     ]);
     return teams.map((row) => ({
-      id: String(row.id), slug: String(row.slug), name: String(row.name), created_at: String(row.created_at),
+      id: String(row.id), slug: String(row.slug), name: String(row.name), created_at: String(row.created_at), scim_external_id: optional(row.scim_external_id),
       member_ids: members.filter((item) => String(item.team_id) === String(row.id)).map((item) => String(item.user_id)),
       project_ids: projects.filter((item) => String(item.team_id) === String(row.id)).map((item) => String(item.project_id)),
     }));
@@ -207,10 +233,27 @@ export class AuthStore {
   }
 
   /** Creates a team; returns null when the slug is taken. */
-  async createTeam(input: { slug: string; name: string }): Promise<TeamRecord | null> {
+  async createTeam(input: { slug: string; name: string; scimExternalId?: string | null }): Promise<TeamRecord | null> {
     const id = uuidV7(); const now = new Date().toISOString();
-    const rows = await this.db.query<{ id: string }>('INSERT INTO teams (id,slug,name,created_at) VALUES (?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING id', [id, input.slug, input.name, now]);
-    return rows.length ? { id, slug: input.slug, name: input.name, created_at: now, member_ids: [], project_ids: [] } : null;
+    const rows = await this.db.query<{ id: string }>('INSERT INTO teams (id,slug,name,created_at,scim_external_id) VALUES (?,?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING id', [id, input.slug, input.name, now, input.scimExternalId ?? null]);
+    return rows.length ? { id, slug: input.slug, name: input.name, created_at: now, member_ids: [], project_ids: [], scim_external_id: input.scimExternalId ?? null } : null;
+  }
+
+  async setTeamExternalId(id: string, externalId: string | null): Promise<void> {
+    await this.db.query('UPDATE teams SET scim_external_id=? WHERE id=?', [externalId, id]);
+  }
+
+  /** Makes `userIds` the team's members; returns who was added and removed. */
+  async setTeamMembers(teamId: string, userIds: string[]): Promise<{ added: string[]; removed: string[] }> {
+    return this.db.transaction(async () => {
+      const current = new Set((await this.db.query<{ user_id: string }>('SELECT user_id FROM team_members WHERE team_id=?', [teamId])).map((row) => String(row.user_id)));
+      const wanted = new Set(userIds);
+      const added = [...wanted].filter((id) => !current.has(id));
+      const removed = [...current].filter((id) => !wanted.has(id));
+      for (const id of removed) await this.removeTeamMember(teamId, id);
+      for (const id of added) await this.addTeamMember(teamId, id);
+      return { added, removed };
+    });
   }
 
   /** Renames a team; returns false when the new slug is taken. */
@@ -384,7 +427,7 @@ function userFrom(row: Row): UserRecord {
     id: String(row.id), email: String(row.email), name: String(row.name), password_hash: optional(row.password_hash), role,
     totp_secret: optional(row.totp_secret), totp_pending_secret: optional(row.totp_pending_secret), totp_enabled_at: optional(row.totp_enabled_at),
     totp_last_step: row.totp_last_step == null ? null : Number(row.totp_last_step), disabled_at: optional(row.disabled_at),
-    created_at: String(row.created_at), updated_at: String(row.updated_at),
+    created_at: String(row.created_at), updated_at: String(row.updated_at), scim_external_id: optional(row.scim_external_id), scim_user_name: optional(row.scim_user_name),
   };
 }
 
